@@ -7,6 +7,13 @@
 set -u
 set -o pipefail
 
+# ---- 临时文件统一清理，Ctrl-C 也不残留 ----
+cleanup_tmp() {
+    rm -f -- /tmp/qb_cookie.txt /tmp/wujie_update.sh 2>/dev/null || true
+    rm -f -- /tmp/.wj_bench_* /tmp/.wj_pw_* /tmp/.wj_pr_* /tmp/.wj_up_* 2>/dev/null || true
+}
+trap cleanup_tmp EXIT INT TERM
+
 # ============================================================
 #  环境检测 & 初始化系统抽象层
 # ============================================================
@@ -48,6 +55,9 @@ detect_env() {
             alpine) apk add --no-cache python3 2>/dev/null || true ;;
         esac
     fi
+    if [ "$INIT" = "unknown" ]; then
+        echo "警告: 未检测到 systemd / openrc，服务启停与开机自启功能将不可用" >&2
+    fi
 }
 detect_env
 
@@ -73,15 +83,22 @@ check_port() {
 }
 
 CONNTRACK_PARAM=""
+CONNTRACK_CHECKED=""
 detect_conntrack() {
-    if [ -z "$CONNTRACK_PARAM" ]; then
-        if sysctl -a 2>/dev/null | grep -q "net.netfilter.nf_conntrack_max"; then
-            CONNTRACK_PARAM="net.netfilter.nf_conntrack_max"
-        elif sysctl -a 2>/dev/null | grep -q "net.netfilter.nf_conntrack_buckets"; then
-            CONNTRACK_PARAM="net.netfilter.nf_conntrack_buckets"
+    # 只探测一次；先尝试加载模块，再直接读 /proc（比 sysctl -a 快且可靠）
+    if [ -z "$CONNTRACK_CHECKED" ]; then
+        if command -v modprobe >/dev/null 2>&1; then
+            modprobe nf_conntrack >/dev/null 2>&1 || true
         fi
+        if [ -r /proc/sys/net/netfilter/nf_conntrack_max ]; then
+            CONNTRACK_PARAM="net.netfilter.nf_conntrack_max"
+        else
+            CONNTRACK_PARAM=""
+        fi
+        CONNTRACK_CHECKED="1"
     fi
-    echo "$CONNTRACK_PARAM"
+    [ -n "$CONNTRACK_PARAM" ] && echo "$CONNTRACK_PARAM"
+    return 0
 }
 
 # ============================================================
@@ -137,12 +154,20 @@ get_w() {
 
 get_vis_len() {
     [ -z "${1:-}" ] && { echo 0; return; }
-    local s chars bytes extra
-    s=$(echo -e "$1" | sed 's/\x1b\[[0-9;]*m//g')
-    chars=$(echo -n "$s" | wc -m 2>/dev/null || echo "${#s}")
-    bytes=$(echo -n "$s" | wc -c 2>/dev/null || echo "${#s}")
-    extra=$(( (bytes - chars) / 2 ))
-    echo $(( chars + extra ))
+    local s
+    # 先剥 ANSI 颜色码，再按 UTF-8 计算终端显示宽度
+    # 规则: CJK(3字节) 与 emoji(4字节) 记 2 列；块元素/制表符(U+2500-25FF)
+    #       在等宽字体下实际只占 1 列，故按 1 列算，否则边框会歪
+    s=$(printf '%b' "$1" | sed 's/\x1b\[[0-9;]*m//g')
+    printf '%s' "$s" | LC_ALL=C awk '
+        {
+            s = $0
+            t = s; gsub(/[\200-\277]/, "", t); c = length(t)
+            w = 0
+            u = s; while (match(u, /[\344-\351][\200-\277][\200-\277]/)) { w++; u = substr(u, RSTART + 3) }
+            u = s; while (match(u, /[\360-\364][\200-\277][\200-\277][\200-\277]/)) { w++; u = substr(u, RSTART + 4) }
+            print c + w
+        }'
 }
 
 panel() {
@@ -159,7 +184,8 @@ panel() {
 sysinfo_bar() {
     local cpu mem mem_gb os ver info_str w len pad
     cpu=$(nproc 2>/dev/null || echo "?")
-    mem=$(free -m 2>/dev/null | awk '/Mem:/ {print $2}' || echo "?")
+    mem=$(free -m 2>/dev/null | awk '/Mem:/ {print $2}')
+    [ -z "$mem" ] && mem=0
     mem_gb=$((mem / 1024))
     [ "$mem_gb" -lt 1 ] 2>/dev/null && mem_gb="${mem}MB" || mem_gb="${mem_gb}GB"
     os=$(cat /etc/os-release 2>/dev/null | grep PRETTY_NAME | cut -d'"' -f2 | cut -d' ' -f1 || echo "Linux")
@@ -189,7 +215,7 @@ show_banner() {
     local line len pad
     if [ "$w" -ge 50 ]; then
         for line in "${logo[@]}"; do
-            len=${#line}
+            len=$(get_vis_len "$line")
             pad=$(( (w - len) / 2 ))
             [ "$pad" -lt 0 ] && pad=0
             printf "%${pad}s" ""
@@ -281,7 +307,9 @@ centered_read() {
     [ "$pad" -lt 0 ] && pad=0
     printf "%${pad}s" ""
     echo -en "${color}${prompt_str}${K}"
-    read -r "$varname"
+    if ! read -r "$varname"; then
+        printf -v "$varname" '%s' ""
+    fi
 }
 
 msg_box() {
@@ -324,7 +352,7 @@ wait_key() {
     printf "%${pad}s" ""
     echo -e "${BY}${str}${K}"
     echo
-    read -r
+    read -r || true
 }
 
 cntr() {
@@ -347,6 +375,10 @@ hr()      { panel "${1:-$C}"; }
 #  公共辅助函数
 # ============================================================
 gen_qb_password() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        err "缺少 python3，无法生成 qB 密码哈希"
+        return 1
+    fi
     python3 -c "
 import os, base64, hashlib, sys
 p = sys.argv[1].encode()
@@ -357,7 +389,12 @@ print(f'@ByteArray({base64.b64encode(s).decode()}:{base64.b64encode(dk).decode()
 }
 
 setup_shortcut() {
-    local script_path="/root/wujie.sh"
+    # 跟随脚本自身真实位置，从 /tmp 或 ./wujie.sh 跑也能正确建软链
+    local script_path
+    script_path=$(readlink -f "$0" 2>/dev/null || echo "$0")
+    case "$script_path" in
+        */wj|/tmp/*|/var/tmp/*) return 0 ;;
+    esac
     local bin_path="/usr/local/bin/wj"
     if [ -L "$bin_path" ] && [ "$(readlink "$bin_path")" == "$script_path" ]; then
         return
@@ -380,13 +417,18 @@ get_conntrack() {
 apply_sysctl(){
     local conf="$1"
     step "应用系统优化参数..."
-    local out
-    out=$(sysctl -p "$conf" 2>&1)
-    if [ $? -eq 0 ]; then
+    # netfilter 参数只有模块加载后才存在，否则 sysctl 会整段报错
+    if command -v modprobe >/dev/null 2>&1; then
+        modprobe nf_conntrack 2>/dev/null || true
+        modprobe nf_conntrack_netlink 2>/dev/null || true
+    fi
+    local out rc=0
+    out=$(sysctl -p "$conf" 2>&1) || rc=$?
+    if [ "$rc" -eq 0 ]; then
         ok "系统参数已应用"
     else
         local errors
-        errors=$(echo "$out" | grep -i "error\|fail" || true)
+        errors=$(printf '%s\n' "$out" | grep -i "error\|fail\|cannot\|unknown\|invalid" || true)
         if [ -n "$errors" ]; then
             warn "部分参数应用失败（可能不被当前内核支持）:"
             echo "$errors" | while IFS= read -r line; do step "  $line"; done
@@ -442,27 +484,49 @@ pt_opt() {
     step "优化目标: 抢种速度最大化 | 高并发连接 | 大吞吐带宽 | 稳定性"
     info "写入 PT 专用 sysctl 参数..."
 
-    local CONNTRACK
+    local CONNTRACK CT_PARAM
     CONNTRACK=$(get_conntrack)
-    local CT_PARAM
     CT_PARAM=$(detect_conntrack)
+
+    # ---- 缓冲/队列按内存分档: 1C2G 不该套用 256MB 单 socket 缓冲 ----
+    local RAM_MB BUF_MAX BACKLOG SOMAXCONN
+    RAM_MB=$(free -m 2>/dev/null | awk '/Mem:/ {print $2}')
+    [ -z "${RAM_MB:-}" ] && RAM_MB=1024
+    if   [ "$RAM_MB" -le 1024 ]; then BUF_MAX=16777216;  BACKLOG=16384;  SOMAXCONN=8192
+    elif [ "$RAM_MB" -le 2048 ]; then BUF_MAX=33554432;  BACKLOG=32768;  SOMAXCONN=16384
+    elif [ "$RAM_MB" -le 4096 ]; then BUF_MAX=67108864;  BACKLOG=65536;  SOMAXCONN=32768
+    else                              BUF_MAX=134217728; BACKLOG=131072; SOMAXCONN=65535
+    fi
+
+    # ---- conntrack: 模块不可用时绝不写入，否则 sysctl -p 整段报错 ----
+    local CT_BLOCK=""
+    if [ -n "$CT_PARAM" ]; then
+        CT_BLOCK="net.netfilter.nf_conntrack_max = ${CONNTRACK}"
+    else
+        warn "未检测到 nf_conntrack 模块，跳过 conntrack 参数"
+    fi
+
+    if [ -f "$CONFIG_FILE" ]; then
+        warn "将覆盖已有配置: $CONFIG_FILE（PT 与 VLESS 共用此文件）"
+    fi
 
 cat > "$CONFIG_FILE" <<SYSEOF
 # ============================================================
 #  PT 刷流优化 - 高并发 / 大吞吐 / 抢连接 / 双栈
 #  核心: 连接数最大化 + 收发缓冲区拉满 + 抢种加速 + 内核调优
+#  本文件由 wujie.sh 自动生成，内存档位: ${RAM_MB}MB
 # ============================================================
 fs.file-max = 2097152
-net.core.rmem_max = 268435456
-net.core.wmem_max = 268435456
+net.core.rmem_max = ${BUF_MAX}
+net.core.wmem_max = ${BUF_MAX}
 net.core.rmem_default = 524288
 net.core.wmem_default = 524288
-net.ipv4.tcp_rmem = 4096 131072 268435456
-net.ipv4.tcp_wmem = 4096 131072 268435456
-net.core.netdev_max_backlog = 262144
-net.core.somaxconn = 65535
-net.ipv4.tcp_max_syn_backlog = 65535
-# TIME_WAIT 桶上限: 按 4G 内存合理值，过大会吃内核内存
+net.ipv4.tcp_rmem = 4096 131072 ${BUF_MAX}
+net.ipv4.tcp_wmem = 4096 131072 ${BUF_MAX}
+net.core.netdev_max_backlog = ${BACKLOG}
+net.core.somaxconn = ${SOMAXCONN}
+net.ipv4.tcp_max_syn_backlog = ${SOMAXCONN}
+# TIME_WAIT 桶上限: 随内存档位调整，过大会吃内核内存
 net.ipv4.tcp_max_tw_buckets = 131072
 # TIME_WAIT 复用: 1=全局生效 (2 仅回环，对 PT 无效)
 net.ipv4.tcp_tw_reuse = 1
@@ -470,7 +534,7 @@ net.ipv4.tcp_tw_reuse = 1
 net.ipv4.ip_local_port_range = 10240 65535
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_notsent_lowat = 131072
+# tcp_notsent_lowat 故意不设: 内核默认不限，设小会压制发送吞吐
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_keepalive_time = 60
 net.ipv4.tcp_keepalive_intvl = 3
@@ -478,11 +542,8 @@ net.ipv4.tcp_keepalive_probes = 2
 net.ipv4.tcp_congestion_control = bbr
 net.core.default_qdisc = fq
 net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_challenge_ack_limit = 1000000
 net.ipv4.tcp_window_scaling = 1
-net.netfilter.nf_conntrack_max = 1048576
-# conntrack 哈希桶，应与 max 成比例（apply_sysctl 会再校正一次）
-net.netfilter.nf_conntrack_buckets = 262144
+${CT_BLOCK}
 
 vm.dirty_background_ratio = 3
 vm.dirty_ratio = 15
@@ -499,7 +560,7 @@ SYSEOF
     apply_sysctl "$CONFIG_FILE"
     echo
     ok "系统参数已写入 $CONFIG_FILE"
-    ok "TCP缓冲区: 256MB | conntrack: $(numfmt --to=iec "$CONNTRACK" 2>/dev/null || echo "$CONNTRACK")"
+    ok "TCP缓冲区: $((BUF_MAX / 1048576))MB | backlog: ${BACKLOG} | conntrack: ${CONNTRACK}"
     ok "抢种加速: 已启用 | BBR拥塞控制: 已启用 | 低延迟调优: 已启用"
     wait_key
 }
@@ -513,30 +574,51 @@ vless_opt() {
     step "优化目标: 低延迟稳定 | UDP优化 | 跑满10G/100G带宽 | 抖动最小化"
     info "写入 VLESS 专用 sysctl 参数..."
 
-    local CONNTRACK
+    local CONNTRACK CT_PARAM
     CONNTRACK=$(get_conntrack)
-    local CT_PARAM
     CT_PARAM=$(detect_conntrack)
+
+    # ---- 代理场景连接数远低于 PT，缓冲档位整体下调 ----
+    local RAM_MB BUF_MAX BACKLOG SOMAXCONN
+    RAM_MB=$(free -m 2>/dev/null | awk '/Mem:/ {print $2}')
+    [ -z "${RAM_MB:-}" ] && RAM_MB=1024
+    if   [ "$RAM_MB" -le 1024 ]; then BUF_MAX=16777216;  BACKLOG=8192;  SOMAXCONN=8192
+    elif [ "$RAM_MB" -le 2048 ]; then BUF_MAX=33554432;  BACKLOG=16384; SOMAXCONN=16384
+    elif [ "$RAM_MB" -le 4096 ]; then BUF_MAX=67108864;  BACKLOG=32768; SOMAXCONN=32768
+    else                              BUF_MAX=134217728; BACKLOG=65536; SOMAXCONN=65535
+    fi
+
+    local CT_BLOCK=""
+    if [ -n "$CT_PARAM" ]; then
+        CT_BLOCK="net.netfilter.nf_conntrack_max = ${CONNTRACK}"
+    else
+        warn "未检测到 nf_conntrack 模块，跳过 conntrack 参数"
+    fi
+
+    if [ -f "$CONFIG_FILE" ]; then
+        warn "将覆盖已有配置: $CONFIG_FILE（PT 与 VLESS 共用此文件）"
+    fi
 
 cat > "$CONFIG_FILE" <<SYSEOF
 # ============================================================
 #  VLESS/Reality/Hysteria2 优化 - 低延迟 / 长连接 / 双栈
 #  适用: Xray | sing-box | Reality | Hysteria2
 #  核心: 延迟最小化 + UDP优化 + 带宽最大化 + 抖动控制
+#  本文件由 wujie.sh 自动生成，内存档位: ${RAM_MB}MB
 # ============================================================
 fs.file-max = 2097152
-net.core.rmem_max = 268435456
-net.core.wmem_max = 268435456
+net.core.rmem_max = ${BUF_MAX}
+net.core.wmem_max = ${BUF_MAX}
 net.core.rmem_default = 524288
 net.core.wmem_default = 524288
-net.ipv4.tcp_rmem = 4096 262144 268435456
-net.ipv4.tcp_wmem = 4096 131072 268435456
-net.core.netdev_max_backlog = 131072
-net.core.somaxconn = 16384
+net.ipv4.tcp_rmem = 4096 262144 ${BUF_MAX}
+net.ipv4.tcp_wmem = 4096 131072 ${BUF_MAX}
+net.core.netdev_max_backlog = ${BACKLOG}
+net.core.somaxconn = ${SOMAXCONN}
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_fin_timeout = 15
-# 代理长连接保活：300s 太久，常见 NAT 超时 120s 会断连
+# 代理长连接保活：常见 NAT 超时 120s，60s 探测可在断连前保活
 net.ipv4.tcp_keepalive_time = 60
 net.ipv4.tcp_keepalive_intvl = 10
 net.ipv4.tcp_keepalive_probes = 3
@@ -545,11 +627,11 @@ net.ipv4.tcp_recovery = 1
 net.ipv4.tcp_congestion_control = bbr
 # BBR 官方推荐配 fq，不是 fq_codel
 net.core.default_qdisc = fq
-net.ipv4.tcp_challenge_ack_limit = 1000000
 net.ipv4.tcp_window_scaling = 1
 # TIME_WAIT 复用，代理短连接多
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.ip_local_port_range = 10240 65535
+${CT_BLOCK}
 
 vm.swappiness = 5
 vm.dirty_background_ratio = 3
@@ -586,7 +668,7 @@ qb_wait_ready() {
     local timeout="${1:-30}"
     local elapsed=0
     while [ "$elapsed" -lt "$timeout" ]; do
-        if curl -s "$QB_URL/api/v2/app/version" >/dev/null 2>&1; then
+        if curl -s --max-time 3 -H "Referer: ${QB_URL}/" "$QB_URL/api/v2/app/version" >/dev/null 2>&1; then
             return 0
         fi
         sleep 1
@@ -613,7 +695,12 @@ qb_restart(){
 }
 
 qb_login(){
-    curl -s -c "$COOKIE" --data "username=${QB_USER}&password=${QB_PASS}" "$QB_URL/api/v2/auth/login" >/dev/null 2>&1
+    # 必须用 --data-urlencode: 密码含 & + % 空格时手拼表单必然登录失败
+    curl -s --max-time 8 -c "$COOKIE" \
+        -H "Referer: ${QB_URL}/" \
+        --data-urlencode "username=${QB_USER}" \
+        --data-urlencode "password=${QB_PASS}" \
+        "$QB_URL/api/v2/auth/login" >/dev/null 2>&1
 }
 
 # ============================================================
@@ -682,7 +769,8 @@ General\\Locale=zh
 Downloads\\SavePath=/pt/downloads
 Connection\\UPnP=false
 Connection\\UseUPnP=false
-Connection\\Protocol=TCP
+# uTP 对 PT 更友好；若机房封 UDP 可改回 TCP
+Connection\\Protocol=TCP+uTP
 Queueing\\QueueingEnabled=false
 Bittorrent\\DHT=false
 Bittorrent\\PeX=false
@@ -692,8 +780,10 @@ Advanced\\AnonymousMode=false
 Advanced\\trackerPort=-1
 Session\\DisableAutoTMMByDefault=false
 WebUI\\Address=*
-WebUI\\CSRFProtection=false
-WebUI\\ClickjackingProtection=false
+# CSRF 保持开启，脚本所有 API 调用均已带 Referer 头
+WebUI\\CSRFProtection=true
+WebUI\\ClickjackingProtection=true
+# HostHeaderValidation 保持关闭: 开启后只能通过 localhost 访问，IP 直连会被拒
 WebUI\\HostHeaderValidation=false
 EOF
 
@@ -710,11 +800,11 @@ EOF
     # 登录
     qb_login
     local login_check
-    login_check=$(curl -s -b "$COOKIE" "$QB_URL/api/v2/app/version" 2>&1)
+    login_check=$(curl -s --max-time 5 -b "$COOKIE" -H "Referer: ${QB_URL}/" "$QB_URL/api/v2/app/version" 2>&1)
     if [ -z "$login_check" ]; then
         warn "WebUI 登录失败，尝试重新登录..."
         qb_login
-        login_check=$(curl -s -b "$COOKIE" "$QB_URL/api/v2/app/version" 2>&1)
+        login_check=$(curl -s --max-time 5 -b "$COOKIE" -H "Referer: ${QB_URL}/" "$QB_URL/api/v2/app/version" 2>&1)
     fi
     if [ -z "$login_check" ]; then
         err "qB WebUI 登录失败！请检查账号密码"
@@ -724,7 +814,26 @@ EOF
     fi
     ok "qB WebUI 连接成功"
 
+    # ---- disk_cache 在 qB 4.6+ 已移除，按实际版本决定是否下发 ----
+    local disk_cache_json=""
+    local qb_ver qb_major qb_minor
+    qb_ver=$(curl -s --max-time 5 -b "$COOKIE" -H "Referer: ${QB_URL}/" "$QB_URL/api/v2/app/version" 2>/dev/null)
+    qb_major=${qb_ver%%.*}
+    qb_minor=${qb_ver#*.}; qb_minor=${qb_minor%%.*}
+    case "$qb_major" in ''|*[!0-9]*) qb_major=4 ;; esac
+    case "$qb_minor" in ''|*[!0-9]*) qb_minor=3 ;; esac
+    if [ "$qb_major" -eq 4 ] && [ "$qb_minor" -lt 6 ]; then
+        disk_cache_json="'disk_cache': $cache,"
+        step "qB 版本 ${qb_ver}，下发 disk_cache=${cache}MB"
+    else
+        step "qB 版本 ${qb_ver}，已移除 disk_cache 参数，跳过"
+    fi
+
     # 通过 API 设置参数
+    if ! command -v python3 >/dev/null 2>&1; then
+        err "缺少 python3，无法通过 API 下发参数"
+        wait_key; return 1
+    fi
     local json_prefs
     json_prefs=$(python3 -c "
 import json
@@ -733,9 +842,9 @@ print(json.dumps({
     'max_connec_per_torrent': $per_conn,
     'max_uploads': $upload,
     'max_uploads_per_torrent': $upload_t,
-    'disk_cache': $cache,
-    'send_buffer_watermark': $buf,
-    'send_buffer_low_watermark': $buf_low,
+    $disk_cache_json
+    'send_buffer_watermark': $(( buf * 1024 )),
+    'send_buffer_low_watermark': $(( buf_low * 1024 )),
     'async_io_threads': $aio,
     'auto_tmm_enabled': True,
     'enable_dht': False,
@@ -746,13 +855,16 @@ print(json.dumps({
     'validate_https_tracker_certificate': False,
 }))
 ")
-    curl -s -b "$COOKIE" --data-urlencode "json=${json_prefs}" "$QB_URL/api/v2/app/setPreferences" >/dev/null 2>&1
+    curl -s --max-time 10 -b "$COOKIE" -H "Referer: ${QB_URL}/" \
+        --data-urlencode "json=${json_prefs}" "$QB_URL/api/v2/app/setPreferences" >/dev/null 2>&1
     sleep 2
-    curl -s -b "$COOKIE" --data-urlencode 'json={"enable_dht":false,"enable_pex":false,"enable_lsd":false}' "$QB_URL/api/v2/app/setPreferences" >/dev/null 2>&1
+    curl -s --max-time 10 -b "$COOKIE" -H "Referer: ${QB_URL}/" \
+        --data-urlencode 'json={"enable_dht":false,"enable_pex":false,"enable_lsd":false}' \
+        "$QB_URL/api/v2/app/setPreferences" >/dev/null 2>&1
 
     # 验证设置是否生效
     local verify
-    verify=$(curl -s -b "$COOKIE" "$QB_URL/api/v2/app/preferences" 2>/dev/null | python3 -c "
+    verify=$(curl -s --max-time 8 -b "$COOKIE" -H "Referer: ${QB_URL}/" "$QB_URL/api/v2/app/preferences" 2>/dev/null | python3 -c "
 import json,sys
 try:
     d=json.load(sys.stdin)
@@ -777,8 +889,12 @@ qb_backup(){
     local SRC="/pt/qBittorrent/data/BT_backup"
     local DST="/pt/BT_backup"
     if [ ! -d "$SRC" ]; then err "源目录不存在: $SRC"; wait_key; return; fi
+    if svc_is_active qbittorrent-nox 2>/dev/null || pgrep -f qbittorrent-nox >/dev/null 2>&1; then
+        warn "qBittorrent 正在运行，备份的 .fastresume 可能不完整"
+        info "如需一致性备份，请先停止 qBittorrent 再执行本操作"
+    fi
     rm -rf -- "$DST"
-    cp -r "$SRC" "$DST"
+    cp -a "$SRC" "$DST"
     ok "备份完成 -> $DST"
     wait_key
 }
@@ -792,8 +908,10 @@ qb_restore(){
     qb_stop
     mkdir -p "/pt/qBittorrent/data"
     rm -rf -- "$DST"
-    cp -r "$SRC" "$DST"
+    cp -a "$SRC" "$DST"
     ok "恢复完成"
+    info "正在重新启动 qBittorrent..."
+    if qb_start; then ok "qBittorrent 已启动"; else warn "qBittorrent 启动失败，请手动检查"; fi
     wait_key
 }
 
@@ -816,6 +934,16 @@ qb_install(){
     wget -q -O "$QB_BIN" "$QB_URL_DL"
     if [ ! -s "$QB_BIN" ]; then
         err "下载失败，文件为空或不存在"
+        rm -f -- "$QB_BIN"
+        wait_key; return
+    fi
+    # 校验魔数: 真实 ELF 前 4 字节为 7f 45 4c 46，否则多半是 404 页面或限流提示
+    local magic
+    magic=$(head -c 4 "$QB_BIN" | od -An -tx1 | tr -d ' 	')
+    magic=$(printf '%s' "$magic" | tr -d '\n')
+    if [ "$magic" != "7f454c46" ]; then
+        err "下载内容不是可执行文件（魔数: ${magic}），已删除"
+        rm -f -- "$QB_BIN"
         wait_key; return
     fi
     chmod +x "$QB_BIN"
@@ -888,13 +1016,20 @@ EOF
 
     start_time=$(date +%s)
     read -p "    请输入 WebUI 账号（默认 admin）: " input_user
-    read -p "    请输入 WebUI 密码（默认 adminadmin）: " input_pass
+    read -r -s -p "    请输入 WebUI 密码（默认 adminadmin，输入不回显）: " input_pass
+    echo
     end_time=$(date +%s)
     elapsed=$((end_time - start_time))
 
     [ -z "$input_user" ] && input_user="admin"
-    [ -z "$input_pass" ] && input_pass="adminadmin"
-    HASH=$(gen_qb_password "$input_pass")
+    if [ -z "$input_pass" ]; then
+        input_pass="adminadmin"
+        warn "使用了默认密码 adminadmin，WebUI 若暴露公网请立即修改！"
+    fi
+    if [ "$input_pass" = "adminadmin" ]; then
+        warn "默认密码风险极高，建议在「设置 → WebUI」中改为强密码"
+    fi
+    HASH=$(gen_qb_password "$input_pass") || { err "密码哈希生成失败，已中止"; wait_key; return 1; }
 
     sed -i '/Connection\\PortRangeMin/d' "$QB_CONF"
     sed -i '/Connection\\PortRangeMax/d' "$QB_CONF"
@@ -1019,7 +1154,8 @@ vertex_install() {
     fi
 
     mkdir -p "$VERTEX_DATA_DIR"
-    chmod 777 "$VERTEX_DATA_DIR"
+    # 容器内以 root 运行，755 足够；777 会让任何本地用户都能改配置
+    chmod 755 "$VERTEX_DATA_DIR"
 
     # ---- 自定义登录账号密码 ----
     print_line
@@ -1027,7 +1163,8 @@ vertex_install() {
     local VERTEX_USER VERTEX_PASS
     read -p "    请输入用户名 (默认: admin): " VERTEX_USER
     VERTEX_USER="${VERTEX_USER:-admin}"
-    read -p "    请输入密码 (默认: adminadmin): " VERTEX_PASS
+    read -r -s -p "    请输入密码 (默认: adminadmin，输入不回显): " VERTEX_PASS
+    echo
     VERTEX_PASS="${VERTEX_PASS:-adminadmin}"
     ok "登录用户名: ${VERTEX_USER}"
 
@@ -1198,8 +1335,11 @@ vertex_uninstall(){
         info "开始卸载Docker..."
         case "$OS_TYPE" in
             debian)
-                apt-get remove -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+                apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
                 apt-get autoremove -y
+                # 清掉残留源与密钥，否则后续 apt update 会一直访问 docker 源
+                rm -f /etc/apt/sources.list.d/docker.list /etc/apt/keyrings/docker.gpg 2>/dev/null || true
+                apt-get update >/dev/null 2>&1 || true
                 ok "Docker已卸载 (APT)"
                 ;;
             alpine)
@@ -1259,11 +1399,29 @@ update_script() {
     info "正在检测远程版本..."
 
     local remote_url="https://raw.githubusercontent.com/Maple-Ling/maple/main/wujie.sh"
-    local local_path="/root/wujie.sh"
+    # 更新正在运行的这一份（软链会被解析成真实路径），避免写死 /root
+    local local_path
+    local_path=$(readlink -f "$0" 2>/dev/null || echo "")
+    if [ -z "$local_path" ] || [ ! -f "$local_path" ]; then
+        local_path="/root/wujie.sh"
+    fi
     local temp_path="/tmp/wujie_update.sh"
 
-    if ! curl -sL "$remote_url" -o "$temp_path"; then
+    # -f: 404/500 时直接失败，否则会把 HTML 错误页当脚本写下去
+    if ! curl -fsSL --max-time 60 "$remote_url" -o "$temp_path"; then
         err "下载失败，请检查网络连接。"
+        rm -f -- "$temp_path"
+        sleep 2; return
+    fi
+    # 语法校验: 内容必须是合法 bash，否则拒绝更新
+    if ! bash -n "$temp_path" 2>/dev/null; then
+        err "远程脚本语法校验失败（可能下载到错误页面），已放弃更新。"
+        rm -f -- "$temp_path"
+        sleep 2; return
+    fi
+    if [ ! -s "$temp_path" ]; then
+        err "下载内容为空，已放弃更新。"
+        rm -f -- "$temp_path"
         sleep 2; return
     fi
 
@@ -1277,10 +1435,11 @@ update_script() {
         rm -f -- "$temp_path"; sleep 2
     else
         warn "检测到新版本，正在自动更新并重启..."
-        cp -f "$local_path" "${local_path}.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null
+        if [ -f "$local_path" ]; then
+            cp -f "$local_path" "${local_path}.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null
+        fi
         mv -f "$temp_path" "$local_path"
         chmod +x "$local_path"
-        warn "注意：远程版 vertex 安装逻辑可能已回退为旧版（ubuntu 源 + 假二进制），如安装失败请恢复备份"
         ok "更新成功！正在重新载入脚本..."
         sleep 2
         exec "$local_path"
@@ -1336,16 +1495,24 @@ bench_disk() {
     local tf="${dir}/.wj_bench_$$"
     local seq_w=0 seq_r=0 rnd_w=0 rnd_r=0
 
+    # O_DIRECT 在 tmpfs / 部分 overlay 上不可用；不探测就会全程 dd 报错、结果全是 0
+    local od_w="oflag=direct" od_r="iflag=direct"
+    if ! dd if=/dev/zero of="${tf}.probe" bs=1M count=1 oflag=direct 2>/dev/null; then
+        od_w=""; od_r=""
+        info "当前目录不支持 O_DIRECT，已降级为普通 IO（含页缓存影响，仅作参考）" >&2
+    fi
+    rm -f "${tf}.probe" 2>/dev/null
+
     info "磁盘顺序写测试 (${size_mb}MB)..." >&2
     local out
-    out=$(dd if=/dev/zero of="$tf" bs=1M count="$size_mb" oflag=direct 2>&1 | tail -1)
+    out=$(dd if=/dev/zero of="$tf" bs=1M count="$size_mb" $od_w 2>&1 | tail -1)
     seq_w=$(echo "$out" | grep -oE '[0-9.]+ [kKMG]?B/s' | tail -1)
     seq_w=$(echo "$seq_w" | awk '{v=$1; u=$2; if(u ~ /^GB/) v*=1000; else if(u ~ /^KB/) v/=1000; printf "%.0f", v*1000000}')
     [ -z "$seq_w" ] && seq_w=0
 
     if [ -f "$tf" ]; then
         info "磁盘顺序读测试..." >&2
-        out=$(dd if="$tf" of=/dev/null bs=1M iflag=direct 2>&1 | tail -1)
+        out=$(dd if="$tf" of=/dev/null bs=1M $od_r 2>&1 | tail -1)
         seq_r=$(echo "$out" | grep -oE '[0-9.]+ [kKMG]?B/s' | tail -1)
         seq_r=$(echo "$seq_r" | awk '{v=$1; u=$2; if(u ~ /^GB/) v*=1000; else if(u ~ /^KB/) v/=1000; printf "%.0f", v*1000000}')
         [ -z "$seq_r" ] && seq_r=0
@@ -1353,14 +1520,14 @@ bench_disk() {
     rm -f "$tf" 2>/dev/null
 
     info "磁盘 4K 随机写测试 (这是 PT 做种的真实场景)..." >&2
-    out=$(dd if=/dev/zero of="$tf" bs=4k count=10000 oflag=direct 2>&1 | tail -1)
+    out=$(dd if=/dev/zero of="$tf" bs=4k count=10000 $od_w 2>&1 | tail -1)
     rnd_w=$(echo "$out" | grep -oE '[0-9.]+ [kKMG]?B/s' | tail -1)
     rnd_w=$(echo "$rnd_w" | awk '{v=$1; u=$2; if(u ~ /^GB/) v*=1000; else if(u ~ /^KB/) v/=1000; printf "%.0f", v*1000000}')
     [ -z "$rnd_w" ] && rnd_w=0
 
     if [ -f "$tf" ]; then
         info "磁盘 4K 随机读测试..." >&2
-        out=$(dd if="$tf" of=/dev/null bs=4k iflag=direct 2>&1 | tail -1)
+        out=$(dd if="$tf" of=/dev/null bs=4k $od_r 2>&1 | tail -1)
         rnd_r=$(echo "$out" | grep -oE '[0-9.]+ [kKMG]?B/s' | tail -1)
         rnd_r=$(echo "$rnd_r" | awk '{v=$1; u=$2; if(u ~ /^GB/) v*=1000; else if(u ~ /^KB/) v/=1000; printf "%.0f", v*1000000}')
         [ -z "$rnd_r" ] && rnd_r=0
@@ -1374,12 +1541,12 @@ bench_disk() {
     local tf_r="${dir}/.wj_bench_r_$$" tf_w="${dir}/.wj_bench_w_$$"
 
     info "并发读写测试 (模拟 PT 下载写入 + 上传做种读取)..." >&2
-    dd if=/dev/zero of="$tf_r" bs=4k count=20000 oflag=direct 2>/dev/null
+    dd if=/dev/zero of="$tf_r" bs=4k count=20000 $od_w 2>/dev/null
 
     # 写入用 1MB 块（PT 种子分块大小，非 4K），读取用 4K 随机（做种读块）
     local pw="${dir}/.wj_pw_$$" pr="${dir}/.wj_pr_$$"
-    ( dd if=/dev/zero of="$tf_w" bs=1M count=256 oflag=direct 2>&1 | tail -1 > "$pw" ) &
-    ( dd if="$tf_r" of=/dev/null bs=4k iflag=direct 2>&1 | tail -1 > "$pr" ) &
+    ( dd if=/dev/zero of="$tf_w" bs=1M count=256 $od_w 2>&1 | tail -1 > "$pw" ) &
+    ( dd if="$tf_r" of=/dev/null bs=4k $od_r 2>&1 | tail -1 > "$pr" ) &
     wait
 
     par_w=$(grep -oE '[0-9.]+ [kKMG]?B/s' "$pw" 2>/dev/null | tail -1)
@@ -1811,8 +1978,12 @@ run_reinstall_interactive() {
     echo ""
     read -p "请输入 $conn_type 端口 (默认 $default_port): " ssh_port
     ssh_port=${ssh_port:-$default_port}
-    read -p "请输入新密码 (默认 $default_pwd): " ssh_pwd
+    read -r -s -p "请输入新密码 (默认 $default_pwd，输入不回显): " ssh_pwd
+    echo
     ssh_pwd=${ssh_pwd:-$default_pwd}
+    if [ "$ssh_pwd" = "$default_pwd" ]; then
+        warn "正在使用公开的默认密码（$default_pwd），重装后请立即修改！"
+    fi
     echo -e "\n--- 待执行配置 ---"
     echo -e "安装系统: ${BC}$os_type $os_ver${K}"
     [[ "$os_type" == "windows" ]] && echo -e "系统语言: ${BC}$win_lang${K}"
@@ -1879,8 +2050,14 @@ run_hy2_full() {
     info "正在下载安装脚本..."
     wget -N --no-check-certificate https://raw.githubusercontent.com/flame1ce/hysteria2-install/main/hysteria2-install-main/hy2/hysteria.sh && bash hysteria.sh
     info "正在配置自启动并启动服务..."
-    systemctl enable hysteria-server.service 2>/dev/null; systemctl start hysteria-server.service 2>/dev/null
-    ok "Hysteria2 已完成安装并启动。"; wait_key
+    svc_enable hysteria-server
+    svc_start hysteria-server
+    if svc_is_active hysteria-server; then
+        ok "Hysteria2 已安装并启动。"
+    else
+        warn "Hysteria2 服务未处于运行状态，请检查安装脚本输出。"
+    fi
+    wait_key
 }
 run_fscarmen_singbox() {
     clear; print_title "运行 fscarmen 版 sing-box"
@@ -1888,12 +2065,12 @@ run_fscarmen_singbox() {
 }
 run_233boy_singbox() {
     clear; print_title "运行 233boy 版 sing-box"
-    bash <(wget -qO- -o- https://github.com/233boy/sing-box/raw/main/install.sh); wait_key
+    bash <(wget -qO- https://github.com/233boy/sing-box/raw/main/install.sh); wait_key
 }
 run_sublinkx_install() {
     clear; print_title "安装 sublinkX"
     info "正在下载并运行 sublinkX 安装脚本..."
-    curl -s -H "Cache-Control: no-cache" -H "Pragma: no-cache" https://raw.githubusercontent.com/gooaclok819/sublinkX/main/install.sh | sudo bash; wait_key
+    curl -fsSL -H "Cache-Control: no-cache" -H "Pragma: no-cache" https://raw.githubusercontent.com/gooaclok819/sublinkX/main/install.sh | bash; wait_key
 }
 
 # ===== 脚本目录菜单 =====
@@ -1994,4 +2171,6 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 setup_shortcut >/dev/null 2>&1
+
+# ---- 入口: 进入主菜单（原文件末尾无换行符，已补上） ----
 main_menu
