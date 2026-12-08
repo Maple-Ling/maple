@@ -1470,6 +1470,87 @@ fmt_mbps() {
 }
 
 # 找一块可写的测试目录
+# ---------- 性能测试辅助 ----------
+# 把 dd 输出的 "498 MB/s" 统一转成 字节/秒
+dd_rate() {
+    local s
+    s=$(printf '%s' "$1" | grep -oE '[0-9.]+ *[kKMG]?B/s' | tail -1)
+    if [ -z "$s" ]; then echo 0; return 0; fi
+    printf '%s' "$s" | awk '{v=$1; u=$2;
+        if (u ~ /^GB/) v *= 1e9;
+        else if (u ~ /^MB/) v *= 1e6;
+        else if (u ~ /^[kK]B/) v *= 1e3;
+        printf "%.0f", v}'
+}
+
+# 纳秒时间戳；BusyBox date 不支持 %N 时降级到秒
+now_ns() {
+    local t
+    t=$(date +%s%N 2>/dev/null)
+    case "$t" in
+        ''|*[!0-9]*) echo $(( $(date +%s) * 1000000000 )) ;;
+        *) echo "$t" ;;
+    esac
+}
+
+# 4K 小块并发测速：N 个 dd 同时跑，聚合吞吐
+# 参数: 目录 并发数 每个MB read|write 源文件 O_DIRECT参数
+bench_par_io() {
+    local dir="$1" np="$2" mb="$3" op="$4" src="$5" od="$6"
+    local i=1 cnt t0 t1 tot ms pid files="" pids=""
+    cnt=$(( mb * 1024 / 4 ))
+
+    t0=$(now_ns)
+    while [ "$i" -le "$np" ]; do
+        if [ "$op" = "write" ]; then
+            files="$files ${dir}/.wj_par_${i}_$$"
+            dd if=/dev/zero of="${dir}/.wj_par_${i}_$$" bs=4k count="$cnt" $od 2>/dev/null &
+        else
+            dd if="$src" of=/dev/null bs=4k count="$cnt" $od 2>/dev/null &
+        fi
+        pids="$pids $!"
+        i=$(( i + 1 ))
+    done
+    for pid in $pids; do wait "$pid" 2>/dev/null; done
+    t1=$(now_ns)
+
+    tot=$(( np * mb * 1024 * 1024 ))
+    ms=$(( (t1 - t0) / 1000000 ))
+    [ "$ms" -le 0 ] && ms=1
+    [ -n "$files" ] && rm -f $files 2>/dev/null
+    echo $(( tot * 1000 / ms ))
+}
+
+# fio 测真随机 4K，在指定文件上跑，返回 字节/秒
+# 文件必须已存在，避免把 256MB 的文件预分配时间算进测速窗口
+bench_fio_on() {
+    local f="$1" rw="$2" rt="${3:-10}"
+    local out b num unit
+    out=$(fio --name=wj --filename="$f" --rw="$rw" --bs=4k --iodepth=32 \
+            --ioengine=libaio --direct=1 --size=256m --runtime="$rt" --time_based \
+            --numjobs=1 --group_reporting 2>/dev/null \
+          | grep -m1 -E '^  (read|write):')
+    b=$(printf '%s' "$out" | grep -oE 'BW=[0-9.]+[KMG]?iB/s' | head -1)
+    if [ -z "$b" ]; then echo 0; return 0; fi
+    num=$(printf '%s' "$b" | sed 's/BW=//; s/iB\/s//')
+    case "$b" in
+        *GiB/s*) unit=1073741824 ;;
+        *MiB/s*) unit=1048576 ;;
+        *KiB/s*) unit=1024 ;;
+        *)       unit=1 ;;
+    esac
+    awk -v n="$num" -v u="$unit" 'BEGIN{printf "%.0f", n*u}'
+}
+
+# fio 测真随机 4K（自建临时文件），返回 字节/秒
+bench_fio() {
+    local dir="$1" rw="$2"
+    local f="${dir}/.wj_fio_$$" r
+    r=$(bench_fio_on "$f" "$rw" 10)
+    rm -f "$f" 2>/dev/null
+    echo "$r"
+}
+
 bench_pick_dir() {
     local d
     for d in /pt /root /var/tmp /tmp; do
@@ -1480,110 +1561,239 @@ bench_pick_dir() {
     echo "/tmp"
 }
 
+# 确保 fio 可用：没有就询问是否安装，装不上返回 1（调用方降级）
+bench_ensure_fio() {
+    command -v fio >/dev/null 2>&1 && return 0
+
+    # 非交互环境问不了，直接降级（设备节点存在不代表能打开，要真开一次）
+    if ! { : </dev/tty; } 2>/dev/null; then
+        BENCH_NOTE="${BENCH_NOTE:+$BENCH_NOTE；}未装 fio 且无终端可询问，4K 用顺序并发 dd 代替"
+        return 1
+    fi
+
+    printf '  未检测到 fio（真随机 4K 测试需要，约 3-6MB）。现在安装？[Y/n] ' >&2
+    local ans=""
+    read -r ans 2>/dev/null </dev/tty || ans="n"
+    case "$ans" in
+        n|N|no|NO|No)
+            BENCH_NOTE="${BENCH_NOTE:+$BENCH_NOTE；}未装 fio（已跳过），4K 用顺序并发 dd 代替"
+            return 1 ;;
+    esac
+
+    local pm=""
+    if command -v apt-get >/dev/null 2>&1; then
+        pm="apt-get"
+    elif command -v apk >/dev/null 2>&1; then
+        pm="apk"
+    fi
+    if [ -z "$pm" ]; then
+        warn "找不到 apt-get / apk，无法自动安装 fio" >&2
+        BENCH_NOTE="${BENCH_NOTE:+$BENCH_NOTE；}未装 fio（无包管理器），4K 用顺序并发 dd 代替"
+        return 1
+    fi
+
+    local log="/tmp/.wj_fio_install.$$.log"
+    info "正在安装 fio（$pm）..." >&2
+    if [ "$pm" = "apt-get" ]; then
+        # 先直接装；软件源索引过期时再更新重试一次
+        if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fio >"$log" 2>&1; then
+            { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fio; } >>"$log" 2>&1
+        fi
+    else
+        apk add --no-cache fio >"$log" 2>&1
+    fi
+
+    if command -v fio >/dev/null 2>&1; then
+        info "fio 安装成功 ($(fio --version 2>/dev/null | head -1))" >&2
+        rm -f "$log" 2>/dev/null
+        return 0
+    fi
+    warn "fio 安装失败，日志在 $log" >&2
+    BENCH_NOTE="${BENCH_NOTE:+$BENCH_NOTE；}fio 安装失败，4K 用顺序并发 dd 代替"
+    return 1
+}
+
 # 磁盘测速: 顺序读写 + 4K 随机
 bench_disk() {
     local dir size_mb
     dir=$(bench_pick_dir)
-    size_mb=256
-    # 空间不足时降级
+    size_mb=512
+    BENCH_DIR="$dir"
+    BENCH_NOTE=""
+    BENCH_METHOD="dd"
+
     local avail_mb
     avail_mb=$(df -m "$dir" 2>/dev/null | awk 'NR==2{print $4}')
-    if [ -n "$avail_mb" ] && [ "$avail_mb" -lt 1024 ]; then
-        size_mb=64
+    if [ -n "$avail_mb" ] && [ "$avail_mb" -lt 2048 ]; then
+        size_mb=128
+    fi
+
+    # 有其他磁盘负载时结果不可信，先告诉用户
+    if pgrep -x qbittorrent-nox >/dev/null 2>&1; then
+        BENCH_NOTE="qBittorrent 正在运行，实测值会偏低；要准确结果请先暂停所有种子"
+        warn "$BENCH_NOTE" >&2
     fi
 
     local tf="${dir}/.wj_bench_$$"
-    local seq_w=0 seq_r=0 rnd_w=0 rnd_r=0
 
-    # O_DIRECT 在 tmpfs / 部分 overlay 上不可用；不探测就会全程 dd 报错、结果全是 0
+    # O_DIRECT 在 tmpfs / 部分 overlay 上不可用
     local od_w="oflag=direct" od_r="iflag=direct"
     if ! dd if=/dev/zero of="${tf}.probe" bs=1M count=1 oflag=direct 2>/dev/null; then
         od_w=""; od_r=""
-        info "当前目录不支持 O_DIRECT，已降级为普通 IO（含页缓存影响，仅作参考）" >&2
+        BENCH_NOTE="${BENCH_NOTE:+$BENCH_NOTE；}该目录不支持 O_DIRECT，结果含页缓存影响，仅供参考"
+        info "当前目录不支持 O_DIRECT，已降级为普通 IO" >&2
     fi
     rm -f "${tf}.probe" 2>/dev/null
 
-    info "磁盘顺序写测试 (${size_mb}MB)..." >&2
+    local seq_w=0 seq_r=0 ser_w=0 ser_r=0 blk_w=0 blk_r=0 par_w=0 par_r=0
     local out
+
+    info "磁盘顺序写测试 (${size_mb}MB, 1M 块)..." >&2
     out=$(dd if=/dev/zero of="$tf" bs=1M count="$size_mb" $od_w 2>&1 | tail -1)
-    seq_w=$(echo "$out" | grep -oE '[0-9.]+ [kKMG]?B/s' | tail -1)
-    seq_w=$(echo "$seq_w" | awk '{v=$1; u=$2; if(u ~ /^GB/) v*=1000; else if(u ~ /^KB/) v/=1000; printf "%.0f", v*1000000}')
-    [ -z "$seq_w" ] && seq_w=0
+    seq_w=$(dd_rate "$out")
 
     if [ -f "$tf" ]; then
         info "磁盘顺序读测试..." >&2
         out=$(dd if="$tf" of=/dev/null bs=1M $od_r 2>&1 | tail -1)
-        seq_r=$(echo "$out" | grep -oE '[0-9.]+ [kKMG]?B/s' | tail -1)
-        seq_r=$(echo "$seq_r" | awk '{v=$1; u=$2; if(u ~ /^GB/) v*=1000; else if(u ~ /^KB/) v/=1000; printf "%.0f", v*1000000}')
-        [ -z "$seq_r" ] && seq_r=0
+        seq_r=$(dd_rate "$out")
     fi
-    rm -f "$tf" 2>/dev/null
 
-    info "磁盘 4K 随机写测试 (这是 PT 做种的真实场景)..." >&2
-    out=$(dd if=/dev/zero of="$tf" bs=4k count=10000 $od_w 2>&1 | tail -1)
-    rnd_w=$(echo "$out" | grep -oE '[0-9.]+ [kKMG]?B/s' | tail -1)
-    rnd_w=$(echo "$rnd_w" | awk '{v=$1; u=$2; if(u ~ /^GB/) v*=1000; else if(u ~ /^KB/) v/=1000; printf "%.0f", v*1000000}')
-    [ -z "$rnd_w" ] && rnd_w=0
+    # ---- 4K 小块：串行 vs 并发 ----
+    # dd 是串行发 I/O 的（队列深度恒为 1），吞吐 = 1/单次延迟，
+    # 只能反映延迟，测不出 SSD 的并发能力。所以两个数都给。
+    info "4K 小块串行写 (40MB, 队列深度=1)..." >&2
+    out=$(dd if=/dev/zero of="${tf}_4k" bs=4k count=10240 $od_w 2>&1 | tail -1)
+    ser_w=$(dd_rate "$out")
 
+    if [ -f "${tf}_4k" ]; then
+        info "4K 小块串行读 (队列深度=1)..." >&2
+        out=$(dd if="${tf}_4k" of=/dev/null bs=4k count=10240 $od_r 2>&1 | tail -1)
+        ser_r=$(dd_rate "$out")
+    fi
+    rm -f "${tf}_4k" 2>/dev/null
+
+    if bench_ensure_fio; then
+        info "检测到 fio，用 fio 测真随机 4K (iodepth=32)..." >&2
+        blk_w=$(bench_fio "$dir" randwrite)
+        blk_r=$(bench_fio "$dir" randread)
+        if [ "$blk_w" -gt 0 ] || [ "$blk_r" -gt 0 ]; then
+            BENCH_METHOD="fio 随机"
+        else
+            info "fio 结果为空，回退到并发 dd" >&2
+            blk_w=0; blk_r=0
+        fi
+    fi
+
+    if [ "$blk_w" -le 0 ] && [ "$blk_r" -le 0 ]; then
+        BENCH_METHOD="dd 8 路并发"
+        info "用 8 路并发 dd 逼近真实队列深度..." >&2
+        info "（注意：这是顺序 4K 并发，不是真随机，但能反映并发能力）" >&2
+        blk_w=$(bench_par_io "$dir" 8 8 write "" "$od_w")
+        if [ -f "$tf" ]; then
+            blk_r=$(bench_par_io "$dir" 8 32 read "$tf" "$od_r")
+        fi
+    fi
+
+    # ---- 并发读写（PT 真实场景）----
+    # 下载新种 = 1 路顺序大块写入；做种上传 = 多个种子同时 4K 读。
+    # 所以这里用 1 写 + 4 读并发，而不是单读单写。
+    local tf_w="${tf}_w"
+    local pw="${dir}/.wj_pw_$$"
+    local rd_n=4
+    local i pf
+    local pr_files=""
     if [ -f "$tf" ]; then
-        info "磁盘 4K 随机读测试..." >&2
-        out=$(dd if="$tf" of=/dev/null bs=4k $od_r 2>&1 | tail -1)
-        rnd_r=$(echo "$out" | grep -oE '[0-9.]+ [kKMG]?B/s' | tail -1)
-        rnd_r=$(echo "$rnd_r" | awk '{v=$1; u=$2; if(u ~ /^GB/) v*=1000; else if(u ~ /^KB/) v/=1000; printf "%.0f", v*1000000}')
-        [ -z "$rnd_r" ] && rnd_r=0
+        if [ "$BENCH_METHOD" = "fio 随机" ]; then
+            info "并发读写测试 (10 秒, 1 路写入 + fio 随机读 iodepth=32)..." >&2
+        else
+            info "并发读写测试 (10 秒, 1 路写入 + ${rd_n} 路读取, 模拟多种子做种)..." >&2
+        fi
+        local wcmd
+        if command -v timeout >/dev/null 2>&1; then
+            wcmd="timeout -s INT 10 dd if=/dev/zero of=$tf_w bs=1M count=$size_mb $od_w"
+        else
+            wcmd="dd if=/dev/zero of=$tf_w bs=1M count=$size_mb $od_w"
+        fi
+        if [ "$BENCH_METHOD" = "fio 随机" ]; then
+            # 与单项测试用同一方法、同一队列深度，唯一变量是有没有并发写入，
+            # 这样算出来的衰减才是真实衰减，而不是两种测法的差异
+            local fiof="${dir}/.wj_fio_c_$$"
+            dd if=/dev/zero of="$fiof" bs=1M count=256 2>/dev/null
+            ( $wcmd 2>&1 | tail -1 > "$pw" ) &
+            par_r=$(bench_fio_on "$fiof" randread 10)
+            wait
+            rm -f "$fiof" 2>/dev/null
+        else
+            ( $wcmd 2>&1 | tail -1 > "$pw" ) &
+            i=1
+            while [ "$i" -le "$rd_n" ]; do
+                pf="${dir}/.wj_pr_${i}_$$"
+                pr_files="$pr_files $pf"
+                if command -v timeout >/dev/null 2>&1; then
+                    ( timeout -s INT 10 dd if="$tf" of=/dev/null bs=4k $od_r 2>&1 | tail -1 > "$pf" ) &
+                else
+                    ( dd if="$tf" of=/dev/null bs=4k count=16384 $od_r 2>&1 | tail -1 > "$pf" ) &
+                fi
+                i=$(( i + 1 ))
+            done
+            wait
+            # 各路读取在同一时间窗口内，速率相加即聚合带宽
+            par_r=0
+            for pf in $pr_files; do
+                par_r=$(( par_r + $(dd_rate "$(cat "$pf" 2>/dev/null)") ))
+            done
+        fi
+        par_w=$(dd_rate "$(cat "$pw" 2>/dev/null)")
     fi
-    rm -f "$tf" 2>/dev/null
 
-    # ============ 并发测试: PT 真实场景 ============
-    # PT 刷流时下载写入与上传做种读取是同时进行的，
-    # 磁盘总带宽固定，单跑数据会高估承载能力
-    local par_w=0 par_r=0
-    local tf_r="${dir}/.wj_bench_r_$$" tf_w="${dir}/.wj_bench_w_$$"
+    rm -f "$tf" "$tf_w" "$pw" $pr_files 2>/dev/null
 
-    info "并发读写测试 (模拟 PT 下载写入 + 上传做种读取)..." >&2
-    dd if=/dev/zero of="$tf_r" bs=4k count=20000 $od_w 2>/dev/null
-
-    # 写入用 1MB 块（PT 种子分块大小，非 4K），读取用 4K 随机（做种读块）
-    local pw="${dir}/.wj_pw_$$" pr="${dir}/.wj_pr_$$"
-    ( dd if=/dev/zero of="$tf_w" bs=1M count=256 $od_w 2>&1 | tail -1 > "$pw" ) &
-    ( dd if="$tf_r" of=/dev/null bs=4k $od_r 2>&1 | tail -1 > "$pr" ) &
-    wait
-
-    par_w=$(grep -oE '[0-9.]+ [kKMG]?B/s' "$pw" 2>/dev/null | tail -1)
-    par_w=$(echo "$par_w" | awk '{v=$1; u=$2; if(u ~ /^GB/) v*=1000; else if(u ~ /^KB/) v/=1000; printf "%.0f", v*1000000}')
-    [ -z "$par_w" ] && par_w=0
-
-    par_r=$(grep -oE '[0-9.]+ [kKMG]?B/s' "$pr" 2>/dev/null | tail -1)
-    par_r=$(echo "$par_r" | awk '{v=$1; u=$2; if(u ~ /^GB/) v*=1000; else if(u ~ /^KB/) v/=1000; printf "%.0f", v*1000000}')
-    [ -z "$par_r" ] && par_r=0
-
-    rm -f "$tf_r" "$tf_w" "$pw" "$pr" 2>/dev/null
-
-    # 回传: 顺序写 顺序读 随机写 随机读 并发写 并发读
-    echo "${seq_w}|${seq_r}|${rnd_w}|${rnd_r}|${par_w}|${par_r}"
+    # 回传: 顺序写 顺序读 串行4K写 串行4K读 并发4K写 并发4K读 并发写 并发读 目录 方式 备注
+    echo "${seq_w}|${seq_r}|${ser_w}|${ser_r}|${blk_w}|${blk_r}|${par_w}|${par_r}|${dir}|${BENCH_METHOD}|${BENCH_NOTE}"
 }
 
 # 网络测速: 只测 2 轮，取最大值避免 DNS/节点抖动误判
 bench_net() {
     local dl=0 ul=0 tmpf="/tmp/.wj_up_$$"
-    local url="https://speed.cloudflare.com/__down?bytes=50000000"
+    local i b best v sz got
 
-    info "下载测速 (最多 2 次)..." >&2
-    local i v best=0
-    for i in 1 2; do
-        v=$(curl -4 -o /dev/null -s -w '%{speed_download}' --max-time 30 "$url" 2>/dev/null)
-        v=${v%%.*}; [ -z "$v" ] && v=0
-        [ "$v" -gt "$best" ] && best=$v
+    # Cloudflare 对 bytes 参数有上限，超过直接 403 只回 1 字节。
+    # 所以逐个降级试，并且必须校验真的收到了数据。
+    info "下载测速 (预热 + 多档重试)..." >&2
+    curl -4 -o /dev/null -s --max-time 3 \
+        "https://speed.cloudflare.com/__down?bytes=25000000" 2>/dev/null
+
+    for b in 50000000 25000000 10000000; do
+        best=0
+        for i in 1 2 3; do
+            v=$(curl -4 -o /dev/null -s -w '%{speed_download} %{size_download}' \
+                --max-time 30 "https://speed.cloudflare.com/__down?bytes=$b" 2>/dev/null)
+            sz=$(printf '%s' "$v" | awk '{print $2}')
+            got=$(printf '%s' "$v" | awk '{print $1}')
+            got=${got%%.*}
+            [ -z "$got" ] && got=0
+            # 只收到几字节说明被拒绝，这个数不能用
+            if [ -n "$sz" ] && [ "$sz" -gt 1000000 ] && [ "$got" -gt "$best" ]; then
+                best=$got
+            fi
+        done
+        if [ "$best" -gt 0 ]; then
+            dl=$best
+            break
+        fi
+        info "  ${b} 字节档不可用，降级重试..." >&2
     done
-    dl=$best
 
-    info "上传测速 (最多 2 次)..." >&2
+    info "上传测速..." >&2
     dd if=/dev/zero of="$tmpf" bs=1M count=50 2>/dev/null
     best=0
-    for i in 1 2; do
-        v=$(curl -4 -o /dev/null -s -w '%{speed_upload}' --max-time 40 -X POST --data-binary @"$tmpf" "https://speed.cloudflare.com/__up" 2>/dev/null)
-        v=${v%%.*}; [ -z "$v" ] && v=0
-        [ "$v" -gt "$best" ] && best=$v
+    for i in 1 2 3; do
+        v=$(curl -4 -o /dev/null -s -w '%{speed_upload} %{size_download}' --max-time 40 \
+            -X POST --data-binary @"$tmpf" "https://speed.cloudflare.com/__up" 2>/dev/null)
+        got=$(printf '%s' "$v" | awk '{print $1}')
+        got=${got%%.*}
+        [ -z "$got" ] && got=0
+        [ "$got" -gt "$best" ] && best=$got
     done
     ul=$best
     rm -f "$tmpf" 2>/dev/null
@@ -1593,15 +1803,23 @@ bench_net() {
 
 # 延迟测试
 bench_latency() {
-    local h best=""
-    for h in 1.1.1.1 8.8.8.8; do
-        local r
-        r=$(ping -c 2 -W 2 "$h" 2>/dev/null | tail -1 | awk -F'/' '{print $5}')
-        if [ -n "$r" ]; then
-            best=$r; break
+    # 多目标取丢包最少的那个，并记录各目标的延迟/丢包明细
+    local h out avg loss best_avg="" best_loss=999 detail=""
+    for h in 1.1.1.1 9.9.9.9 8.8.8.8; do
+        out=$(ping -c 5 -W 2 "$h" 2>/dev/null)
+        [ -z "$out" ] && continue
+        avg=$(printf '%s' "$out" | awk -F'/' '/rtt|round-trip/ {print $5; exit}')
+        loss=$(printf '%s' "$out" | grep -oE '[0-9]+% packet loss' | awk '{print $1+0}')
+        [ -z "$avg" ] && continue
+        [ -z "$loss" ] && loss=0
+        detail="${detail}${h} ${avg}ms/${loss}%  "
+        if [ "$loss" -lt "$best_loss" ]; then
+            best_loss=$loss
+            best_avg=$avg
         fi
     done
-    echo "${best:-0}"
+    # 通过返回值回传，避免子 shell 拿不到全局变量
+    echo "${best_avg:-0}|${detail}"
 }
 
 # 主测试入口
@@ -1618,33 +1836,55 @@ speed_test() {
 
     local disk_res net_res lat
     disk_res=$(bench_disk)
-    local seq_w seq_r rnd_w rnd_r par_w par_r
-    IFS='|' read -r seq_w seq_r rnd_w rnd_r par_w par_r <<< "$disk_res"
+    local seq_w seq_r ser_w ser_r blk_w blk_r par_w par_r
+    local b_dir b_method b_note
+    IFS='|' read -r seq_w seq_r ser_w ser_r blk_w blk_r par_w par_r \
+        b_dir b_method b_note <<< "$disk_res"
 
     net_res=$(bench_net)
     local dl ul
     IFS='|' read -r dl ul <<< "$net_res"
 
-    lat=$(bench_latency)
+    local lat_res lat_detail
+    lat_res=$(bench_latency)
+    IFS='|' read -r lat lat_detail <<< "$lat_res"
 
     # ================= 结果展示 =================
     echo
     print_line
     print_title "测试结果"
 
-    cntr "【 磁盘 IO - 单项测试 】" "$BC"
-    step "顺序写入:   $(fmt_bw "$seq_w")   ($(fmt_mbps "$seq_w"))"
-    step "顺序读取:   $(fmt_bw "$seq_r")   ($(fmt_mbps "$seq_r"))"
-    step "4K 随机写:  $(fmt_bw "$rnd_w")   ($(fmt_mbps "$rnd_w"))"
-    step "4K 随机读:  $(fmt_bw "$rnd_r")   ($(fmt_mbps "$rnd_r"))"
+    step "测试目录: ${b_dir:-未知}    测试方式: ${b_method:-dd}"
+    [ -n "${b_note:-}" ] && warn "$b_note"
     echo
 
-    cntr "【 磁盘 IO - 并发测试 】PT 真实场景" "$BM"
-    step "4K 随机读(做种上传): $(fmt_bw "$par_r")   ($(fmt_mbps "$par_r"))"
-    step "1M 顺序写(下载写入): $(fmt_bw "$par_w")   ($(fmt_mbps "$par_w"))"
-    if [ "$rnd_r" -gt 0 ] && [ "$par_r" -gt 0 ]; then
-        local decay=$(( (rnd_r - par_r) * 100 / rnd_r ))
-        [ "$decay" -gt 0 ] && step "并发衰减: 随机读下降 ${decay}%（读写互抢带宽）"
+    cntr "【 磁盘 IO - 顺序大块 (1M) 】" "$BC"
+    step "顺序写入:   $(fmt_bw "$seq_w")   ($(fmt_mbps "$seq_w"))"
+    step "顺序读取:   $(fmt_bw "$seq_r")   ($(fmt_mbps "$seq_r"))"
+    echo
+
+    cntr "【 磁盘 IO - 4K 小块 】队列深度决定一切" "$BM"
+    step "串行写(队列=1): $(fmt_bw "$ser_w")   ($(fmt_mbps "$ser_w"))   $(( ser_w / 4096 )) IOPS"
+    step "串行读(队列=1): $(fmt_bw "$ser_r")   ($(fmt_mbps "$ser_r"))   $(( ser_r / 4096 )) IOPS"
+    step "并发写(队列>1): $(fmt_bw "$blk_w")   ($(fmt_mbps "$blk_w"))   $(( blk_w / 4096 )) IOPS"
+    step "并发读(队列>1): $(fmt_bw "$blk_r")   ($(fmt_mbps "$blk_r"))   $(( blk_r / 4096 )) IOPS"
+    if [ "$ser_r" -gt 0 ] && [ "$blk_r" -gt 0 ]; then
+        local gain=$(( blk_r * 100 / ser_r - 100 ))
+        [ "$gain" -gt 0 ] && step "并发带来的读提升: +${gain}%（单线程 dd 严重低估了这块盘）"
+    fi
+    echo
+
+    cntr "【 磁盘 IO - 并发读写 】PT 真实场景" "$BM"
+    step "4K 读(做种上传): $(fmt_bw "$par_r")   ($(fmt_mbps "$par_r"))"
+    step "1M 写(下载写入): $(fmt_bw "$par_w")   ($(fmt_mbps "$par_w"))"
+    if [ "$blk_r" -gt 0 ] && [ "$par_r" -gt 0 ]; then
+        local decay=$(( (blk_r - par_r) * 100 / blk_r ))
+        if [ "$decay" -gt 0 ]; then
+            step "并发衰减: 4K 读下降 ${decay}%（读写互抢带宽）"
+        elif [ "$decay" -lt 0 ]; then
+            step "并发读高于单项读 +$(( -decay ))%，单项测值受干扰偏低"
+        fi
+        [ "$decay" -eq 0 ] && step "并发读与单项读持平"
     fi
     echo
 
@@ -1652,27 +1892,26 @@ speed_test() {
     step "下载:       $(fmt_bw "$dl")   ($(fmt_mbps "$dl"))"
     step "上传:       $(fmt_bw "$ul")   ($(fmt_mbps "$ul"))"
     step "延迟:       ${lat} ms"
+    [ -n "${lat_detail:-}" ] && step "各目标:     ${lat_detail}"
     echo
 
     # ================= 限速建议 =================
     # PT 刷流是下载+上传同时进行的，必须用并发测试数据：
-    #   上传做种 -> 吃 并发4K随机读 (par_r)
-    #   下载新种 -> 吃 并发4K随机写 (par_w)
+    #   上传做种 -> 吃 并发 4K 读 (par_r)
+    #   下载新种 -> 吃 并发 1M 写 (par_w)
     # 两者已在同一时刻测得，不会重复计算磁盘带宽
     # 若并发数据缺失，回退到单项值
-    [ "$par_r" -le 0 ] && par_r=$rnd_r
-    [ "$par_w" -le 0 ] && par_w=$rnd_w
+    [ "$par_r" -le 0 ] && par_r=$blk_r
+    [ "$par_w" -le 0 ] && par_w=$blk_w
 
     local up_limit down_limit
 
-    # 上传限速：并发随机读 与 网络上传 取较小
     local disk_up_cap=$(( par_r * 70 / 100 ))
     local net_up_cap=$(( ul * 85 / 100 ))
     up_limit=$disk_up_cap
     [ "$net_up_cap" -lt "$up_limit" ] && up_limit=$net_up_cap
     [ "$up_limit" -le 0 ] && up_limit=$(( 10 * 1000000 ))
 
-    # 下载限速：PT 下载是 1MB 块顺序写，吃并发顺序写能力
     local disk_down_cap=$(( par_w * 60 / 100 ))
     local net_down_cap=$(( dl * 85 / 100 ))
     down_limit=$disk_down_cap
@@ -1682,19 +1921,16 @@ speed_test() {
     local up_mb down_mb mid_up_mb mid_down_mb
     local ag_up_mb ag_down_mb
 
-    # 保守 = 安全值 60%，给突发留余量
     up_mb=$(( up_limit * 60 / 100 / 1000000 ))
     down_mb=$(( down_limit * 60 / 100 / 1000000 ))
     [ "$up_mb" -lt 5 ] && up_mb=5
     [ "$down_mb" -lt 5 ] && down_mb=5
 
-    # 中等 = 安全值 85%
     mid_up_mb=$(( up_limit * 85 / 100 / 1000000 ))
     mid_down_mb=$(( down_limit * 85 / 100 / 1000000 ))
     [ "$mid_up_mb" -lt 8 ] && mid_up_mb=8
     [ "$mid_down_mb" -lt 8 ] && mid_down_mb=8
 
-    # 激进 = 贴并发实测极限 95%
     ag_up_mb=$(( par_r * 95 / 100 / 1000000 ))
     ag_down_mb=$(( par_w * 90 / 100 / 1000000 ))
     local ag_up_net=$(( ul * 95 / 100 / 1000000 ))
@@ -1721,46 +1957,48 @@ speed_test() {
     print_line
     cntr "【 瓶颈诊断 】" "$BM"
 
-    # 并发读写合计带宽（磁盘总带宽上限）
     local par_total=$(( par_r + par_w ))
     step "并发读写合计: $(fmt_bw "$par_total")"
 
-    if [ "$rnd_r" -gt 0 ] && [ "$seq_w" -gt 0 ]; then
-        local ratio=$(( rnd_r * 100 / seq_w ))
+    if [ "$blk_r" -gt 0 ] && [ "$seq_w" -gt 0 ]; then
+        local ratio=$(( blk_r * 100 / seq_w ))
         if [ "$ratio" -lt 10 ]; then
-            step "磁盘 IO 极差（4K随机读仅为顺序写的 ${ratio}%），这是主要瓶颈"
+            step "4K 并发读仅为顺序写的 ${ratio}%，小 IO 是主要瓶颈"
         elif [ "$ratio" -lt 30 ]; then
-            step "磁盘 IO 偏弱（4K随机读为顺序写的 ${ratio}%），建议保守限速"
+            step "4K 并发读为顺序写的 ${ratio}%，小 IO 偏弱，建议保守限速"
         else
-            step "磁盘 IO 尚可（4K随机读为顺序写的 ${ratio}%）"
+            step "4K 并发读为顺序写的 ${ratio}%，磁盘 IO 尚可"
         fi
     fi
 
-    # 并发衰减：读写互相抢带宽的程度
-    if [ "$rnd_r" -gt 0 ] && [ "$par_r" -gt 0 ]; then
-        local decay=$(( (rnd_r - par_r) * 100 / rnd_r ))
-        if [ "$decay" -ge 30 ]; then
-            step "并发衰减严重（随机读下降 ${decay}%），读写互相抢带宽，必须降速"
-        elif [ "$decay" -ge 10 ]; then
-            step "并发衰减明显（随机读下降 ${decay}%），建议保守档"
+    if [ "$blk_r" -gt 0 ] && [ "$par_r" -gt 0 ]; then
+        local decay2=$(( (blk_r - par_r) * 100 / blk_r ))
+        if [ "$decay2" -ge 30 ]; then
+            step "并发衰减严重（4K 读下降 ${decay2}%），读写互相抢带宽，必须降速"
+        elif [ "$decay2" -ge 10 ]; then
+            step "并发衰减明显（4K 读下降 ${decay2}%），建议保守档"
+        elif [ "$decay2" -gt 0 ]; then
+            step "并发衰减较小（4K 读下降 ${decay2}%），读写互扰不严重"
+        elif [ "$decay2" -eq 0 ]; then
+            step "并发读与单项读持平，读写互不干扰"
         else
-            step "并发衰减较小（随机读下降 ${decay}%），读写互扰不严重"
+            step "并发读反而高于单项读（+$(( -decay2 ))%），说明单项测值偏低"
+            step "  通常是测单项时被其他 IO 干扰，建议暂停 qB 后重测"
         fi
     fi
 
-    # 磁盘 vs 网络 对比：哪个是真瓶颈
     if [ "$par_r" -gt 0 ] && [ "$ul" -gt 0 ]; then
         if [ "$par_r" -lt "$ul" ]; then
-            step "磁盘随机读($(fmt_bw "$par_r")) < 网络上传($(fmt_bw "$ul"))，磁盘是上传瓶颈"
+            step "磁盘 4K 读($(fmt_bw "$par_r")) < 网络上传($(fmt_bw "$ul"))，磁盘是上传瓶颈"
         else
-            step "网络上传($(fmt_bw "$ul")) < 磁盘随机读($(fmt_bw "$par_r"))，网络是上传瓶颈"
+            step "网络上传($(fmt_bw "$ul")) < 磁盘 4K 读($(fmt_bw "$par_r"))，网络是上传瓶颈"
         fi
     fi
     if [ "$par_w" -gt 0 ] && [ "$dl" -gt 0 ]; then
         if [ "$par_w" -lt "$dl" ]; then
-            step "磁盘顺序写($(fmt_bw "$par_w")) < 网络下载($(fmt_bw "$dl"))，磁盘是下载瓶颈"
+            step "磁盘 1M 写($(fmt_bw "$par_w")) < 网络下载($(fmt_bw "$dl"))，磁盘是下载瓶颈"
         else
-            step "网络下载($(fmt_bw "$dl")) < 磁盘顺序写($(fmt_bw "$par_w"))，网络是下载瓶颈"
+            step "网络下载($(fmt_bw "$dl")) < 磁盘 1M 写($(fmt_bw "$par_w"))，网络是下载瓶颈"
         fi
     fi
 
@@ -1771,10 +2009,10 @@ speed_test() {
         fi
     fi
 
-    if [ "$par_r" -lt 50000000 ]; then
-        step "并发随机读低于 50MB/s，做种数量多时必然 IO 排队"
+    if [ "$blk_r" -gt 0 ] && [ "$blk_r" -lt 50000000 ]; then
+        step "4K 并发读低于 50MB/s，做种数量多时必然 IO 排队"
     fi
-    if [ "$dl" -lt 100000000 ]; then
+    if [ "$dl" -gt 0 ] && [ "$dl" -lt 100000000 ]; then
         step "下载低于 100MB/s，未跑满千兆，检查线路/DNS"
     fi
 
