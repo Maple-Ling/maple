@@ -517,6 +517,9 @@ cat > "$CONFIG_FILE" <<SYSEOF
 #  本文件由 wujie.sh 自动生成，内存档位: ${RAM_MB}MB
 # ============================================================
 fs.file-max = 2097152
+# 种子目录监控 / 日志跟随，默认 8K 量级在多任务下容易耗尽
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
 net.core.rmem_max = ${BUF_MAX}
 net.core.wmem_max = ${BUF_MAX}
 net.core.rmem_default = 524288
@@ -543,6 +546,11 @@ net.ipv4.tcp_congestion_control = bbr
 net.core.default_qdisc = fq
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_window_scaling = 1
+# 单 socket 辅助数据(控制消息)缓冲上限，默认 20KB 在多连接下偏小
+net.core.optmem_max = 65536
+# 每轮 NAPI 软中断最多处理的包数 / 时间片，高 PPS 下 300 偏小
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 8000
 ${CT_BLOCK}
 
 vm.dirty_background_ratio = 3
@@ -550,6 +558,8 @@ vm.dirty_ratio = 15
 vm.swappiness = 5
 vm.dirty_expire_centisecs = 300
 vm.dirty_writeback_centisecs = 100
+# 降低 dentry/inode 缓存回收压力，PT 海量小文件场景收益明显
+vm.vfs_cache_pressure = 50
 
 # IPv6 双栈支持 — 无 V6 的机器自动忽略，有 V6 的优化
 net.ipv6.conf.all.accept_ra = 1
@@ -607,6 +617,9 @@ cat > "$CONFIG_FILE" <<SYSEOF
 #  本文件由 wujie.sh 自动生成，内存档位: ${RAM_MB}MB
 # ============================================================
 fs.file-max = 2097152
+# 日志跟随 / 配置热加载监控，默认 8K 量级偏小
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
 net.core.rmem_max = ${BUF_MAX}
 net.core.wmem_max = ${BUF_MAX}
 net.core.rmem_default = 524288
@@ -615,6 +628,12 @@ net.ipv4.tcp_rmem = 4096 262144 ${BUF_MAX}
 net.ipv4.tcp_wmem = 4096 131072 ${BUF_MAX}
 net.core.netdev_max_backlog = ${BACKLOG}
 net.core.somaxconn = ${SOMAXCONN}
+# 半连接(SYN)队列必须 >= somaxconn，否则高并发接入时 SYN 先被丢
+net.ipv4.tcp_max_syn_backlog = ${SOMAXCONN}
+# TIME_WAIT 桶上限，代理短连接多，内核默认 8K 量级偏小
+net.ipv4.tcp_max_tw_buckets = 65536
+# 3 = 客户端与服务端同时启用 TFO，重连省一个 RTT
+net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_fin_timeout = 15
@@ -628,6 +647,11 @@ net.ipv4.tcp_congestion_control = bbr
 # BBR 官方推荐配 fq，不是 fq_codel
 net.core.default_qdisc = fq
 net.ipv4.tcp_window_scaling = 1
+# 单 socket 辅助数据(控制消息)缓冲上限，默认 20KB 在多连接下偏小
+net.core.optmem_max = 65536
+# 每轮 NAPI 软中断最多处理的包数 / 时间片，高 PPS 下 300 偏小
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 8000
 # TIME_WAIT 复用，代理短连接多
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.ip_local_port_range = 10240 65535
@@ -638,6 +662,8 @@ vm.dirty_background_ratio = 3
 vm.dirty_ratio = 15
 vm.dirty_expire_centisecs = 300
 vm.dirty_writeback_centisecs = 100
+# 降低 dentry/inode 缓存回收压力，频繁查配置/解析域名时收益明显
+vm.vfs_cache_pressure = 50
 
 # IPv6 双栈支持 — 无 V6 的机器自动忽略，有 V6 的优化
 net.ipv6.conf.all.accept_ra = 1
@@ -706,45 +732,284 @@ qb_login(){
 # ============================================================
 #  qBittorrent 核心优化
 # ============================================================
+
+# ===== 硬件画像 =====
+# 目的：给每个 qB 参数找到它真正依赖的硬件维度，而不是拿 CPU 核数和内存
+# 大小套公式。核数跟磁盘并发能力没有因果关系，内存大小也推不出网络缓冲该多大。
+#
+# 结果存到全局 HW_* 变量，由 qb_derive_params() 消费。
+
+# 统计已加载的种子数。connections_limit 的正确依据是种子数，
+# 因为 libtorrent 文档写明它有一个"每种子至少 2 条"的硬下限。
+hw_torrent_count() {
+    local d="/pt/qBittorrent/data/BT_backup" n=0
+    if [ -d "$d" ]; then
+        n=$(ls -1 "$d" 2>/dev/null | grep -c '\.fastresume$')
+    fi
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    printf '%s' "$n"
+}
+
+# 硬件画像：只采集"有明确物理含义"的量，并写入全局变量。
+# 刻意不测并发饱和点——VPS 上的邻居噪声会让相邻两档的读数差一倍，
+# 据此定线程数等于拿随机数当配置。
+hw_profile() {
+    local dir="$1"
+    HW_CPU=$(nproc)
+    case "$HW_CPU" in ''|*[!0-9]*) HW_CPU=1 ;; esac
+    [ "$HW_CPU" -lt 1 ] && HW_CPU=1
+    HW_RAM=$(free -m | awk '/Mem:/ {print $2}')
+    HW_AVAIL=$(free -m | awk '/Mem:/ {print $7}')
+    HW_SWAP=$(free -m | awk '/Swap:/ {print $2}')
+    case "$HW_RAM" in ''|*[!0-9]*) HW_RAM=1024 ;; esac
+    case "$HW_AVAIL" in ''|*[!0-9]*) HW_AVAIL=$(( HW_RAM / 2 )) ;; esac
+    case "$HW_SWAP" in ''|*[!0-9]*) HW_SWAP=0 ;; esac
+    [ "$HW_AVAIL" -le 0 ] && HW_AVAIL=$(( HW_RAM / 2 ))
+    HW_TORRENTS=$(hw_torrent_count)
+
+    # ---- 4K 随机读 IOPS 与延迟 ----
+    # 单点测 iodepth=32 / numjobs=1，代表"一块盘在合理队列深度下的能力"。
+    # IOPS 只用来给上传槽位设一个"磁盘撑不住"的上限，不参与线程数推导。
+    # 必须按 JSON 结构取 jobs[0].read.iops 和 clat_ns.mean：
+    # fio 的 JSON 里 "mean" 在多个段都出现，用正则抓第一个会抓错键
+    # （曾因此把 2358us 的延迟读成 29us）。
+    HW_IOPS=0
+    HW_LAT_US=0
+    if command -v fio >/dev/null 2>&1 && [ -d "$dir" ]; then
+        local f="${dir%/}/.wj_hw_$$"
+        if dd if=/dev/zero of="$f" bs=1M count=128 2>/dev/null; then
+            local out parsed
+            out=$(fio --name=wj --filename="$f" --rw=randread --bs=4k \
+                    --iodepth=32 --numjobs=1 --ioengine=libaio --direct=1 \
+                    --size=128m --runtime=5 --time_based --group_reporting \
+                    --output-format=json 2>/dev/null)
+            if [ -n "$out" ]; then
+                parsed=$(printf '%s' "$out" | python3 -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    r = d['jobs'][0]['read']
+    print('%.0f %.0f' % (r['iops'], r['clat_ns']['mean'] / 1000.0))
+except Exception:
+    print('0 0')
+" 2>/dev/null)
+                HW_IOPS=$(printf '%s' "$parsed" | awk '{printf "%.0f", $1+0}')
+                HW_LAT_US=$(printf '%s' "$parsed" | awk '{printf "%.0f", $2+0}')
+            fi
+            rm -f "$f" 2>/dev/null
+        fi
+    fi
+    case "$HW_IOPS" in ''|*[!0-9]*) HW_IOPS=0 ;; esac
+    case "$HW_LAT_US" in ''|*[!0-9]*) HW_LAT_US=0 ;; esac
+
+    # ---- 网络 RTT ----
+    # 只用于算单个 peer 的发送缓冲窗口。取三个目标的实测中位数，
+    # ping 不通就退回 150ms（跨国 PT 的常见量级）。
+    HW_RTT=150
+    if command -v ping >/dev/null 2>&1; then
+        local p rtts="" t
+        for p in 1.1.1.1 8.8.8.8 9.9.9.9; do
+            t=$(ping -c 2 -W 2 "$p" 2>/dev/null | sed -n 's/.*time=\([0-9.]*\) ms.*/\1/p' | tail -1)
+            [ -n "$t" ] && rtts="$rtts $t"
+        done
+        if [ -n "$rtts" ]; then
+            HW_RTT=$(printf '%s\n' $rtts | sort -n | awk '{a[NR]=$1} END{printf "%.0f", a[int((NR+1)/2)]}')
+            case "$HW_RTT" in ''|*[!0-9]*) HW_RTT=150 ;; esac
+            # ping 到的是最近的公共 DNS（机房内或同城，通常 1-5ms），
+            # 而 BT peer 分布在全球，跨洲单程就是 100-250ms。
+            # 直接拿这个读数算窗口会把跨洋连接算窄一个数量级，
+            # 所以以 100ms 作为"真实 peer RTT"的下限。
+            [ "$HW_RTT" -lt 100 ] && HW_RTT=100
+        fi
+    fi
+
+    # ---- 上传带宽 ----
+    # 上传槽位数和发送缓冲都要除以它，所以必须实测。
+    #
+    # 探测文件必须足够大：4MB 在百兆以上链路上不到 0.1 秒就传完，读数几乎
+    # 全是 TLS 握手和 TCP 慢启动的开销。实测同一台机器，4MB 读 13.3MB/s、
+    # 16MB 读 39.6MB/s，真实速率被压低三倍，槽位数就跟着少算三倍。
+    #
+    # 取最大值而不是中位数：speed.cloudflare.com 的接收端会随机排队，实测
+    # 同一台机器 5 轮读数 23.8/28.0/29.3/76.2/84.9 MB/s，中位数被服务端
+    # 停顿压到真实速率的一半以下，而最大值两批次之间只差 6%。这些停顿是
+    # 单向下压的，最大值才反映链路本身的能力。
+    HW_NET_UP=0
+    if command -v curl >/dev/null 2>&1; then
+        local i best=0 v f=/tmp/.wj_up_$$
+        head -c $(( 32 * 1024 * 1024 )) /dev/zero > "$f" 2>/dev/null
+        for i in 1 2 3 4 5; do
+            v=$(curl -4 -s -o /dev/null -w '%{speed_upload}' --max-time 30 \
+                -F "file=@$f" https://speed.cloudflare.com/__up 2>/dev/null)
+            v=$(awk -v x="$v" 'BEGIN{printf "%.0f", x+0}')
+            case "$v" in ''|*[!0-9]*) v=0 ;; esac
+            [ "$v" -gt "$best" ] && best=$v
+        done
+        rm -f "$f" 2>/dev/null
+        case "$best" in ''|*[!0-9]*) best=0 ;; esac
+        HW_NET_UP=$best
+    fi
+    # 测不出来按 100Mbps 估。宁可保守，也不要让缓冲算出天文数字。
+    [ "$HW_NET_UP" -le 0 ] && HW_NET_UP=$(( 100 * 1000 * 1000 / 8 ))
+    return 0
+}
+
+# 由硬件画像推导 qB 参数。所有输入都是实测值或系统计数，
+# 不含任何"某台机器上手工测出来"的性能数字。
+# 每个参数的依据都对照 libtorrent 1.2 settings_pack 的官方注释。
+qb_derive_params() {
+    local aio cache upload upload_t max_conn per_conn
+    local buf buf_low factor up_kbps per_peer rtt_ms tor iops_cap conn_min cpu_cap conn_cpu
+
+    # ---- async_io_threads ----
+    # 文档只说它是"磁盘 IO 线程池的线程数"，没有给出与磁盘能力的关系，
+    # 所以不能拿磁盘吞吐反推它。这些线程做的是把 IO 完成事件搬进用户态，
+    # 属 CPU 开销，因此按核数给：每核 2 个，最少 4（默认 10，小机上偏多），
+    # 最多 16（再多只是互相抢调度）。
+    aio=$(( HW_CPU * 2 ))
+    [ "$aio" -lt 4 ] && aio=4
+    [ "$aio" -gt 16 ] && aio=16
+
+    # ---- disk_cache ----
+    # 文档：cache_size 是"写缓存 + 读缓存"，单位 16KiB 块，
+    # 且 peer 的发送/接收缓冲也计入这个额度。
+    # 做种机靠读缓存避免热门 piece 被反复从盘上读，所以纯做种也要给；
+    # 但按"可用内存"的比例给而不是总量——无 swap 的机器吃满就是 OOM。
+    if [ "$HW_SWAP" -eq 0 ]; then
+        cache=$(( HW_AVAIL * 15 / 100 ))
+    else
+        cache=$(( HW_AVAIL * 25 / 100 ))
+    fi
+    [ "$cache" -lt 64 ] && cache=64
+    [ "$cache" -gt 1024 ] && cache=1024
+
+    # ---- max_uploads (unchoke_slots_limit) ----
+    # 文档：unchoke_slots_limit 是同时解除阻塞的 peer 数，在固定槽位 choke
+    # 算法下生效（qB 默认就是 fixed_slots_choker）。
+    # 每多解除一个 peer，就要有独立的上行带宽喂它，否则只是把带宽切碎，
+    # 所以先按"每个 peer 约 256KB/s 才算有效"估；
+    # 再用实测 4K IOPS 压一道：每 256KB/s 的 16KiB 块读约需 16 IOPS。
+    up_kbps=$(( HW_NET_UP / 1024 ))
+    [ "$up_kbps" -le 0 ] && up_kbps=12800
+    upload=$(( up_kbps / 256 ))
+    if [ "$HW_IOPS" -gt 0 ]; then
+        iops_cap=$(( HW_IOPS * 70 / 100 / 16 ))
+        [ "$iops_cap" -lt 20 ] && iops_cap=20
+        [ "$upload" -gt "$iops_cap" ] && upload=$iops_cap
+    fi
+    # 每解除一个 peer 都要单独维护状态机、加密和 piece 挑选，这是纯 CPU 开销，
+    # libtorrent 的 peer 调度又基本是单线程的。单核机器上几百个上传槽位会先
+    # 把 CPU 吃满、反而拖慢整体吞吐，所以按每核 100 个槽位再压一道。
+    cpu_cap=$(( HW_CPU * 100 ))
+    [ "$cpu_cap" -lt 40 ] && cpu_cap=40
+    [ "$upload" -gt "$cpu_cap" ] && upload=$cpu_cap
+    [ "$upload" -lt 20 ] && upload=20
+    [ "$upload" -gt 400 ] && upload=400
+    upload_t=$(( upload / 8 ))
+    [ "$upload_t" -lt 4 ] && upload_t=4
+    [ "$upload_t" -gt 50 ] && upload_t=50
+
+    # ---- max_connec (connections_limit) ----
+    # 文档：connections_limit 有"每种子至少 2 条"的硬下限，
+    # 所以它的依据是种子数，不是 CPU 或内存。
+    # 每个种子按 50 条给（上传中 + 候选 peer + 空闲长连接），
+    # 再与"上传槽位 × 8"取大，免得连接数反过来卡住槽位。
+    tor=$HW_TORRENTS
+    case "$tor" in ''|*[!0-9]*) tor=0 ;; esac
+    if [ "$tor" -le 0 ]; then
+        # 没有任何种子时不存在连接需求，给一个默认量级即可。
+        # 此时若还拿上行带宽去放大连接数，等于凭空造出一堆空连接上限，
+        # 而它又会跟着测速抖动，每跑一次结果都不一样。
+        max_conn=500
+    else
+        max_conn=$(( tor * 50 ))
+        conn_min=$(( upload * 8 ))
+        [ "$conn_min" -gt "$max_conn" ] && max_conn=$conn_min
+    fi
+    # 连接同样吃 CPU：每条连接都要跑加密、收发和超时判断。
+    # 每核 600 条是留了余量的经验上限（qB 默认 500 就在这个量级），
+    # 否则 1 核 VPS 会被算出上千条连接，光调度就耗尽 CPU。
+    conn_cpu=$(( HW_CPU * 600 ))
+    [ "$conn_cpu" -lt 500 ] && conn_cpu=500
+    [ "$max_conn" -gt "$conn_cpu" ] && max_conn=$conn_cpu
+    [ "$max_conn" -lt 500 ] && max_conn=500
+    [ "$max_conn" -gt 4000 ] && max_conn=4000
+    per_conn=$(( max_conn / 10 ))
+    [ "$per_conn" -lt 50 ] && per_conn=50
+    [ "$per_conn" -gt 200 ] && per_conn=200
+
+    # ---- send_buffer_watermark_factor 与 send_buffer_watermark ----
+    # 这两个键必须一起看，文档原文：
+    #   "the current upload rate to a peer is multiplied by this factor to get
+    #    the send buffer watermark... This product is clamped to the
+    #    send_buffer_watermark setting to not exceed the max."
+    # 即：真实水位 = min(该 peer 速率 × factor/100, watermark)。
+    # watermark 只是**上限**，"当上传速率低时实际水位可能更低"，不预分配内存。
+    #
+    # factor/100 的物理含义是"在这个 peer 上囤几秒的数据"。要盖住 2 个 RTT
+    # 才能保证链路始终有数据在飞：factor = 2×RTT/10ms = RTT/5。
+    # 默认 50 已经覆盖 RTT ≤ 250ms，也就是绝大多数互联网 peer，
+    # 所以只有高延迟链路才需要上调，下限保持默认值不动。
+    rtt_ms=$HW_RTT
+    [ "$rtt_ms" -lt 100 ] && rtt_ms=100
+    factor=$(( rtt_ms / 5 ))
+    [ "$factor" -lt 50 ] && factor=50
+    [ "$factor" -gt 200 ] && factor=200
+
+    # 上限要装得下 factor 要求的数据量，否则 factor 被这个上限截断、
+    # 调它等于白调。fair-share 速率 = 上行/槽位。
+    per_peer=$(( up_kbps / upload ))
+    [ "$per_peer" -le 0 ] && per_peer=256
+    buf=$(awk -v r="$per_peer" -v f="$factor" 'BEGIN{printf "%.0f", r*f/100}')
+    # 不低于 libtorrent 默认 500KiB：算出来更小说明默认值已经够宽，
+    # 硬塞一个更小的值只会压住突发，是负优化。
+    [ "$buf" -lt 500 ] && buf=500
+    [ "$buf" -gt 8192 ] && buf=8192
+    # 文档：low watermark 是"初始窗口大小"，决定多快爬到峰值速率，
+    # 建议至少装得下几个块（4 × 16KiB = 64KiB）。
+    buf_low=$(( buf / 4 ))
+    [ "$buf_low" -lt 64 ] && buf_low=64
+    [ "$buf_low" -ge "$buf" ] && buf_low=$(( buf / 2 ))
+
+    QBD_MAX_CONN=$max_conn
+    QBD_PER_CONN=$per_conn
+    QBD_UPLOAD=$upload
+    QBD_UPLOAD_T=$upload_t
+    QBD_CACHE=$cache
+    QBD_BUF=$buf
+    QBD_BUF_LOW=$buf_low
+    QBD_FACTOR=$factor
+    QBD_AIO=$aio
+    return 0
+}
+
 qb_optimize() {
     local no_wait="${1:-0}"
     clear
     show_submenu_banner "qBittorrent 性能优化" "$BM"
 
-    local CPU RAM MEM_GB RAM_UNIT max_conn per_conn upload upload_t cache
-    local buf_base buf buf_low_base buf_low aio ram_label
-    CPU=$(nproc)
-    RAM=$(free -m | awk '/Mem:/ {print $2}')
+    local CPU RAM MEM_GB max_conn per_conn upload upload_t cache
+    local buf buf_low factor aio ram_label
+
+    # 连接数、缓存、异步线程这些参数跟 CPU 核数没有因果关系，
+    # 拿核数套系数等于瞎猜。这里先实测硬件，再按各自的物理依据推导。
+    step "正在实测硬件性能（约 90 秒）..."
+    hw_profile "$(bench_pick_dir 2>/dev/null || echo /)"
+    qb_derive_params
+
+    CPU=$HW_CPU
+    RAM=$HW_RAM
     MEM_GB=$((RAM / 1024))
     [ "$MEM_GB" -eq 0 ] && MEM_GB=1
-    RAM_UNIT=$(((RAM + 127) / 256))
-    [ "$RAM_UNIT" -lt 1 ] && RAM_UNIT=1
-
-    max_conn=$(( CPU * 250 + RAM_UNIT * 150 ))
-    per_conn=$(( CPU * 50 + RAM_UNIT * 10 ))
-    upload=$(( CPU * 30 + RAM_UNIT * 5 ))
-    upload_t=$(( CPU * 10 + RAM_UNIT * 2 ))
-    cache=$(( RAM / 4 ))
-    [ "$cache" -lt 16 ] && cache=16; [ "$cache" -gt 1024 ] && cache=1024
-    buf=$(( CPU * 1536 + RAM_UNIT * 640 ))
-    [ "$buf" -lt 2048 ] && buf=2048
-    [ "$buf" -gt 32768 ] && buf=32768
-    # 4C4G及以上直接拉满
-    if [ "$CPU" -ge 4 ] && [ "$RAM" -ge 4096 ]; then buf=32768; fi
-    buf_low=$(( CPU * 768 + RAM_UNIT * 320 ))
-    [ "$buf_low" -lt 1024 ] && buf_low=1024
-    [ "$buf_low" -gt 8192 ] && buf_low=8192
-    if [ "$CPU" -ge 4 ] && [ "$RAM" -ge 4096 ]; then buf_low=8192; fi
-    if   [ "$CPU" -le 1 ]; then aio=4
-    elif [ "$CPU" -le 2 ]; then aio=8
-    elif [ "$CPU" -le 3 ]; then aio=12
-    elif [ "$CPU" -le 4 ]; then aio=16
-    elif [ "$CPU" -le 6 ]; then aio=20
-    else aio=24; fi
-    [ "$max_conn" -gt 4000 ] && max_conn=4000
-    [ "$per_conn" -gt 200 ] && per_conn=200
-    [ "$upload" -gt 200 ] && upload=200
-    [ "$upload_t" -gt 30 ] && upload_t=30
+    max_conn=$QBD_MAX_CONN
+    per_conn=$QBD_PER_CONN
+    upload=$QBD_UPLOAD
+    upload_t=$QBD_UPLOAD_T
+    cache=$QBD_CACHE
+    buf=$QBD_BUF
+    buf_low=$QBD_BUF_LOW
+    factor=$QBD_FACTOR
+    aio=$QBD_AIO
 
     ram_label="${RAM}MB"
     [ "$MEM_GB" -ge 1 ] && ram_label="${MEM_GB}GB"
@@ -755,7 +1020,7 @@ qb_optimize() {
     ok "总连接数:     ${max_conn}  (单种: ${per_conn})"
     ok "总上传数:     ${upload}  (单种: ${upload_t})"
     ok "磁盘缓存:     ${cache}MB"
-    ok "Send Buffer:  ${buf}KB / ${buf_low}KB"
+    ok "Send Buffer:  ${buf}KB / ${buf_low}KB  (factor ${factor})"
     ok "Async IO:     ${aio} threads"
     echo
 
@@ -845,6 +1110,7 @@ print(json.dumps({
     $disk_cache_json
     'send_buffer_watermark': $(( buf * 1024 )),
     'send_buffer_low_watermark': $(( buf_low * 1024 )),
+    'send_buffer_watermark_factor': $factor,
     'async_io_threads': $aio,
     'auto_tmm_enabled': True,
     'enable_dht': False,
@@ -868,8 +1134,9 @@ print(json.dumps({
 import json,sys
 try:
     d=json.load(sys.stdin)
-    print(f'max_connec={d.get(\"max_connec\",\"?\")}')
-    print(f'disk_cache={d.get(\"disk_cache\",\"?\")}')
+    print(f'max_connec={d.get(\"max_connec\",\"?\")}  max_uploads={d.get(\"max_uploads\",\"?\")}')
+    print(f'async_io_threads={d.get(\"async_io_threads\",\"?\")}  disk_cache={d.get(\"disk_cache\",\"?\")}')
+    print(f'send_buffer_watermark={d.get(\"send_buffer_watermark\",\"?\")}  factor={d.get(\"send_buffer_watermark_factor\",\"?\")}')
     print(f'validate_https_tracker_certificate={d.get(\"validate_https_tracker_certificate\",\"?\")}')
 except: print('verify failed')
 " 2>/dev/null)
@@ -2017,11 +2284,148 @@ speed_test() {
     fi
 
     echo
-    info "设置方法: qBittorrent → 设置 → 连接 → 全局速率限制"
     info "PT 下载上传同时进行，以上数值已考虑并发互抢"
-    info "建议先跑「保守」观察 IO 等待，稳定后再升「中等」"
+
+    # ---- 一键写入 qBittorrent ----
+    # 坑：WebUI「全局速率限制」输入框单位是 KiB/s，上面显示的是 MB/s，
+    # 手抄会差 1024 倍（想填 25MB/s 却填 25，实际只有 25KiB/s）。所以直接写入。
+    if ! pgrep -x qbittorrent-nox >/dev/null 2>&1; then
+        warn "未检测到运行中的 qBittorrent，无法自动写入"
+        info "手动设置: qBittorrent → 设置 → 连接 → 全局速率限制"
+        info "换算: KiB/s = MB/s × 1024（例如 25 MB/s 应填 25600）"
+        wait_key
+        return 0
+    fi
+
+    print_line
+    cntr "选择一档写入 qBittorrent" "$BC"
+    echo "    1. 保守   上传 $(fmt_bw $((up_mb*1000000)))   下载 $(fmt_bw $((down_mb*1000000)))"
+    echo "    2. 中等   上传 $(fmt_bw $((mid_up_mb*1000000)))   下载 $(fmt_bw $((mid_down_mb*1000000)))"
+    echo "    3. 激进   上传 $(fmt_bw $((ag_up_mb*1000000)))   下载 $(fmt_bw $((ag_down_mb*1000000)))"
+    echo "    4. 不限速（清空限制）"
+    echo "    0. 不写入"
+    local pick=""
+    printf '  请输入 [0-4]: '
+    read -r pick 2>/dev/null </dev/tty || pick="0"
+    case "$pick" in
+        1) qb_apply_limit "保守" $((up_mb*1000000))     $((down_mb*1000000)) ;;
+        2) qb_apply_limit "中等" $((mid_up_mb*1000000)) $((mid_down_mb*1000000)) ;;
+        3) qb_apply_limit "激进" $((ag_up_mb*1000000))  $((ag_down_mb*1000000)) ;;
+        4) qb_apply_limit "不限速" 0 0 ;;
+        *) step "已取消，未改动 qB 设置" ;;
+    esac
 
     wait_key
+}
+
+# ============================================================
+#  把限速写入 qBittorrent
+#  参数单位：字节/秒（与 qB API 一致）
+#  配置文件里 Connection\Global*Limit 用 KiB/s，两者差 1024 倍
+# ============================================================
+qb_apply_limit() {
+    local tier="$1" up_bps="$2" down_bps="$3"
+
+    # 先归一到 KiB/s 再回算字节：qB 内部按 KiB 存，
+    # 非 1024 整数倍的值会被取整，回读校验必然对不上
+    local up_kib=$(( up_bps / 1024 ))
+    local down_kib=$(( down_bps / 1024 ))
+    [ "$up_bps" -eq 0 ] && up_kib=0
+    [ "$down_bps" -eq 0 ] && down_kib=0
+    up_bps=$(( up_kib * 1024 ))
+    down_bps=$(( down_kib * 1024 ))
+
+    echo
+    print_line
+    print_title "写入 qBittorrent 限速"
+    step "档位: ${tier}"
+
+    # 改动前先显示当前值。有的机器限速是特意设的（例如节点机怕 qB 抢
+    # VLESS 带宽），不看一眼就覆盖会把它冲掉，事后很难想起来原值是多少。
+    if [ -f "$QB_CONF" ]; then
+        local cur_dl cur_up
+        cur_dl=$(sed -n 's/^Connection\\GlobalDLLimit=\([0-9]*\).*/\1/p' "$QB_CONF" 2>/dev/null | head -1)
+        cur_up=$(sed -n 's/^Connection\\GlobalUPLimit=\([0-9]*\).*/\1/p' "$QB_CONF" 2>/dev/null | head -1)
+        cur_dl=${cur_dl:-0}
+        cur_up=${cur_up:-0}
+        if [ "$cur_dl" -eq 0 ] && [ "$cur_up" -eq 0 ]; then
+            step "当前: 不限速"
+        else
+            step "当前: 上传 $(awk -v v="$cur_up" 'BEGIN{printf "%.1f", v/1024}') MiB/s   下载 $(awk -v v="$cur_dl" 'BEGIN{printf "%.1f", v/1024}') MiB/s"
+        fi
+    fi
+
+    local up_mib down_mib
+    up_mib=$(awk -v v="$up_kib" 'BEGIN{printf "%.1f", v/1024}')
+    down_mib=$(awk -v v="$down_kib" 'BEGIN{printf "%.1f", v/1024}')
+    if [ "$up_kib" -eq 0 ]; then
+        step "上传: 不限速"
+    else
+        step "上传: ${up_mib} MiB/s   (WebUI 填 ${up_kib})"
+    fi
+    if [ "$down_kib" -eq 0 ]; then
+        step "下载: 不限速"
+    else
+        step "下载: ${down_mib} MiB/s   (WebUI 填 ${down_kib})"
+    fi
+    echo
+
+    # 备份用固定名且只存一份：保留"第一次写入前"的原始状态，
+    # 否则每写一次生成一个文件，回滚时反而不知道该退到哪一份
+    local bak="${QB_CONF}.bak.limit"
+    if [ -f "$QB_CONF" ] && [ ! -f "$bak" ]; then
+        if cp -a "$QB_CONF" "$bak" 2>/dev/null; then
+            step "已备份原始配置: $bak"
+        else
+            bak=""
+            warn "配置备份失败，继续写入"
+        fi
+    elif [ -f "$bak" ]; then
+        step "已有原始配置备份: $bak"
+    fi
+
+    qb_login
+    local ver
+    ver=$(curl -s --max-time 6 -b "$COOKIE" -H "Referer: ${QB_URL}/" "$QB_URL/api/v2/app/version" 2>/dev/null)
+    if [ -z "$ver" ]; then
+        err "qB WebUI 登录失败，未写入任何内容"
+        return 1
+    fi
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        err "缺少 python3，无法下发参数"
+        return 1
+    fi
+
+    local json code
+    json=$(python3 -c "import json;print(json.dumps({'dl_limit':$down_bps,'up_limit':$up_bps}))")
+    code=$(curl -s --max-time 12 -b "$COOKIE" -H "Referer: ${QB_URL}/" \
+        --data-urlencode "json=$json" \
+        "$QB_URL/api/v2/app/setPreferences" -o /dev/null -w '%{http_code}' 2>/dev/null)
+
+    if [ "$code" != "200" ]; then
+        err "写入失败 (HTTP ${code:-无响应})"
+        [ -n "$bak" ] && info "可回滚: cp -a '$bak' '$QB_CONF'"
+        return 1
+    fi
+
+    # 回读验证：HTTP 200 不代表真的生效
+    sleep 1
+    local got gdl gup
+    got=$(curl -s --max-time 8 -b "$COOKIE" -H "Referer: ${QB_URL}/" \
+        "$QB_URL/api/v2/app/preferences" 2>/dev/null \
+        | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('dl_limit',-1),d.get('up_limit',-1))" 2>/dev/null)
+    read -r gdl gup <<< "$got"
+
+    step "回读: 上传 ${gup:-?} B/s   下载 ${gdl:-?} B/s"
+    if [ "${gdl:-x}" = "$down_bps" ] && [ "${gup:-x}" = "$up_bps" ]; then
+        ok "已生效 (qB ${ver})"
+        [ -n "$bak" ] && info "回滚: cp -a '$bak' '$QB_CONF' 后重启 qB"
+    else
+        warn "回读值与写入值不一致，请到 WebUI 设置→连接 确认"
+        [ -n "$bak" ] && info "回滚: cp -a '$bak' '$QB_CONF' 后重启 qB"
+    fi
+    return 0
 }
 
 # ============================================================
