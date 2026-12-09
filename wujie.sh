@@ -679,6 +679,306 @@ SYSEOF
     wait_key
 }
 
+# ============================================================
+#  [3] 游戏加速优化 - 最低延迟 / 抗抖动 / 抗 QoS / 小带宽友好
+# ============================================================
+game_opt() {
+    clear
+    show_submenu_banner "游戏加速优化" "$BM"
+    step "优化目标: 延迟最小化 | 抖动抑制 | 抗 QoS | 防跑满触发商家限制"
+    info "写入独立配置文件，不覆盖 PT / VLESS 优化"
+
+    # ---- 依赖: tc ----
+    if ! command -v tc >/dev/null 2>&1; then
+        warn "缺少 tc，尝试安装 iproute2"
+        case "$OS_TYPE" in
+            debian) apt-get install -y iproute2 >/dev/null 2>&1 || true ;;
+            alpine) apk add --no-cache iproute2 >/dev/null 2>&1 || true ;;
+        esac
+    fi
+    if ! command -v tc >/dev/null 2>&1; then
+        err "tc 不可用，无法做队列整形，已中止"
+        wait_key; return 1
+    fi
+
+    # ---- 网卡识别: 以默认路由所在网卡为准 ----
+    local IFACE
+    IFACE=$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' | head -1)
+    if [ -z "$IFACE" ]; then
+        IFACE=$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -vE '^lo$' | head -1)
+    fi
+    if [ -z "$IFACE" ] || [ ! -e "/sys/class/net/$IFACE" ]; then
+        err "未识别到可用网卡，已中止"
+        wait_key; return 1
+    fi
+    info "目标网卡: $IFACE"
+
+    # ---- 带宽: VPS 链路速率常虚标(显示 10G 实际 3M)，必须以商家标称为准 ----
+    local LINK_SPEED="" DEF_BW=""
+    if [ -r "/sys/class/net/$IFACE/speed" ]; then
+        LINK_SPEED=$(cat "/sys/class/net/$IFACE/speed" 2>/dev/null)
+        case "$LINK_SPEED" in ''|*[!0-9]*) LINK_SPEED="" ;; esac
+    fi
+    if [ -n "$LINK_SPEED" ] && [ "$LINK_SPEED" -gt 0 ]; then
+        DEF_BW=$((LINK_SPEED / 1000))
+    fi
+    step "链路速率(仅供参考): ${DEF_BW:-未知} Mbps — VPS 普遍虚标，请填商家标称值"
+    local BW_IN
+    centered_read "本机实际上行带宽 Mbps（回车默认 ${DEF_BW:-100}）" "$BC" BW_IN
+    [ -z "${BW_IN:-}" ] && BW_IN=${DEF_BW:-100}
+    case "$BW_IN" in ''|*[!0-9]*) err "带宽必须为整数，已中止"; wait_key; return 1 ;; esac
+    [ "$BW_IN" -lt 1 ] && BW_IN=1
+
+    local RTT_IN
+    centered_read "预期往返延迟 ms（回车默认 200，跨境常用）" "$BC" RTT_IN
+    [ -z "${RTT_IN:-}" ] && RTT_IN=200
+    case "$RTT_IN" in ''|*[!0-9]*) RTT_IN=200 ;; esac
+    [ "$RTT_IN" -lt 5 ] && RTT_IN=5
+
+    # ---- 按 BDP 计算缓冲: 过大会 bufferbloat，过小会限速 ----
+    local RATE_KBIT BDP_BYTES RMEM_DEF RMEM_MAX NOTSENT
+    RATE_KBIT=$(( BW_IN * 950 ))                       # 整形到 95%，永不顶满商家限速
+    [ "$RATE_KBIT" -lt 500 ] && RATE_KBIT=500
+    BDP_BYTES=$(( BW_IN * 125000 * RTT_IN / 1000 ))    # 带宽 x RTT
+    [ "$BDP_BYTES" -lt 16384 ] && BDP_BYTES=16384
+
+    RMEM_DEF=$(( BDP_BYTES * 2 ))
+    [ "$RMEM_DEF" -lt 65536 ]   && RMEM_DEF=65536
+    [ "$RMEM_DEF" -gt 1048576 ] && RMEM_DEF=1048576
+    RMEM_MAX=$(( BDP_BYTES * 8 ))
+    [ "$RMEM_MAX" -lt 262144 ]  && RMEM_MAX=262144
+    [ "$RMEM_MAX" -gt 16777216 ] && RMEM_MAX=16777216
+    NOTSENT=$BDP_BYTES
+    [ "$NOTSENT" -lt 16384 ] && NOTSENT=16384
+
+    # ---- 全局 UDP 内存与 backlog 按内存分档 ----
+    local RAM_MB UDPMEM BACKLOG SOMAXCONN
+    RAM_MB=$(free -m 2>/dev/null | awk '/Mem:/ {print $2}')
+    [ -z "${RAM_MB:-}" ] && RAM_MB=1024
+    if   [ "$RAM_MB" -le 1024 ]; then UDPMEM="32768 43690 65536";   BACKLOG=2048;  SOMAXCONN=2048
+    elif [ "$RAM_MB" -le 2048 ]; then UDPMEM="43690 58254 87381";   BACKLOG=4096;  SOMAXCONN=4096
+    elif [ "$RAM_MB" -le 4096 ]; then UDPMEM="65536 87381 131072";  BACKLOG=8192;  SOMAXCONN=8192
+    else                              UDPMEM="131072 174762 262144"; BACKLOG=16384; SOMAXCONN=16384
+    fi
+
+    local CONNTRACK CT_PARAM CT_BLOCK=""
+    CONNTRACK=$(get_conntrack)
+    CT_PARAM=$(detect_conntrack)
+    if [ -n "$CT_PARAM" ]; then
+        CT_BLOCK="net.netfilter.nf_conntrack_max = ${CONNTRACK}"
+    else
+        warn "未检测到 nf_conntrack 模块，跳过 conntrack 参数"
+    fi
+
+    local GAME_CONF="/etc/sysctl.d/99-game-opt.conf"
+    info "写入 $GAME_CONF ..."
+
+cat > "$GAME_CONF" <<SYSEOF
+# ============================================================
+#  游戏加速优化 - 最低延迟 / 抗抖动 / 抗 QoS / 小带宽友好
+#  本文件由 wujie.sh 自动生成，与 PT / VLESS 优化互不覆盖
+#  带宽: ${BW_IN} Mbps | 预期RTT: ${RTT_IN} ms | BDP: ${BDP_BYTES} 字节
+#  内存档位: ${RAM_MB}MB
+# ============================================================
+
+# ---- 缓冲区按 BDP 设定 ----
+# 缓冲区远超 BDP 不会提速，只会让包在队列里排队 → bufferbloat → 延迟飙升
+net.core.rmem_default = ${RMEM_DEF}
+net.core.wmem_default = ${RMEM_DEF}
+net.core.rmem_max = ${RMEM_MAX}
+net.core.wmem_max = ${RMEM_MAX}
+net.ipv4.tcp_rmem = 4096 ${RMEM_DEF} ${RMEM_MAX}
+net.ipv4.tcp_wmem = 4096 ${RMEM_DEF} ${RMEM_MAX}
+
+# ---- 小包低延迟: 游戏/TUIC/Hysteria2 都是纯 UDP 小包 ----
+# udp_rmem_min/udp_wmem_min 保证小 UDP socket 不会被系统压到极低缓冲
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+net.ipv4.udp_mem = ${UDPMEM}
+
+# ---- 未发送数据上限 = 1x BDP，避免发送队列堆积 ----
+net.ipv4.tcp_notsent_lowat = ${NOTSENT}
+
+# ---- 队列: cake 做整形+公平调度，抗 bufferbloat 优于 fq ----
+net.core.default_qdisc = cake
+net.core.netdev_max_backlog = ${BACKLOG}
+net.core.somaxconn = ${SOMAXCONN}
+net.ipv4.tcp_max_syn_backlog = ${SOMAXCONN}
+# 每轮软中断处理量调小: 单核 VPS 上降低收包延迟
+net.core.netdev_budget = 300
+net.core.netdev_budget_usecs = 2000
+
+# ---- 拥塞控制 ----
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_early_retrans = 3
+net.ipv4.tcp_recovery = 1
+
+# ---- 抗 QoS / 抗干扰 ----
+# MTU 探测: 跨境链路 MTU 不一致时自动降包长，避免黑洞
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_window_scaling = 1
+# 早期解复用，省一次协议栈查找，微秒级但免费
+net.ipv4.tcp_early_demux = 1
+net.ipv4.udp_early_demux = 1
+net.ipv4.ip_local_port_range = 10240 65535
+
+# ---- NAT 保活: 运营商 NAT 表 30-120s 超时，60s 探测可保住长连接 ----
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 10
+net.ipv4.tcp_keepalive_probes = 3
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_max_tw_buckets = 32768
+
+net.core.optmem_max = 65536
+fs.file-max = 524288
+${CT_BLOCK}
+
+vm.swappiness = 10
+vm.dirty_background_ratio = 5
+vm.dirty_ratio = 15
+vm.vfs_cache_pressure = 100
+
+# IPv6 双栈（无 V6 的机器自动忽略）
+net.ipv6.conf.all.accept_ra = 1
+net.ipv6.conf.default.accept_ra = 1
+net.ipv6.conf.all.use_tempaddr = 0
+SYSEOF
+
+    apply_sysctl "$GAME_CONF"
+    echo
+
+    # ---- 队列整形: 带看门狗，90 秒内网络不通则自动回退 fq ----
+    local HELPER="/usr/local/bin/game-qdisc.sh"
+    local QDISC_MODE="fq_codel"
+    modprobe sch_cake 2>/dev/null || true
+    if [ -d /sys/module/sch_cake ] || modprobe -n sch_cake >/dev/null 2>&1; then
+        QDISC_MODE="cake"
+    fi
+
+    cat > "$HELPER" <<HELPEOF
+#!/bin/sh
+# 由 wujie.sh 游戏加速优化生成 — 应用低延迟队列整形
+IFACE=\$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i=="dev") print \$(i+1)}' | head -1)
+[ -z "\$IFACE" ] && IFACE=\$(ip -o link show 2>/dev/null | awk -F': ' '{print \$2}' | cut -d'@' -f1 | grep -vE '^lo\$' | head -1)
+[ -z "\$IFACE" ] && exit 1
+modprobe sch_cake 2>/dev/null || true
+# cake: 整形到 ${RATE_KBIT}kbit（约带宽 95%），diffserv4 给游戏小包高优先级
+if tc qdisc replace dev "\$IFACE" root cake bandwidth ${RATE_KBIT}kbit diffserv4 2>/dev/null; then
+    exit 0
+fi
+tc qdisc replace dev "\$IFACE" root fq_codel 2>/dev/null || true
+exit 0
+HELPEOF
+    chmod +x "$HELPER"
+
+    local HELPER_OFF="/usr/local/bin/game-qdisc-off.sh"
+    cat > "$HELPER_OFF" <<'OFFEOF'
+#!/bin/sh
+# 由 wujie.sh 生成 — 停止队列整形，恢复内核默认 fq
+IFACE=$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' | head -1)
+[ -z "$IFACE" ] && IFACE=$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -vE '^lo$' | head -1)
+[ -z "$IFACE" ] && exit 0
+tc qdisc replace dev "$IFACE" root fq 2>/dev/null || true
+exit 0
+OFFEOF
+    chmod +x "$HELPER_OFF"
+
+    # 看门狗: 先起定时回退，验证通过后再撤销
+    cat > /tmp/game-rollback.sh <<RBEOF
+#!/bin/sh
+sleep 90
+tc qdisc replace dev ${IFACE} root fq 2>/dev/null
+RBEOF
+    chmod +x /tmp/game-rollback.sh
+    /tmp/game-rollback.sh >/dev/null 2>&1 &
+    local RB_PID=$!
+
+    "$HELPER"
+    sleep 1
+    local QNOW
+    QNOW=$(tc qdisc show dev "$IFACE" 2>/dev/null | head -1 | awk '{print $2}')
+
+    if ping -c 3 -W 3 1.1.1.1 >/dev/null 2>&1 || ping -c 3 -W 3 223.5.5.5 >/dev/null 2>&1; then
+        kill "$RB_PID" 2>/dev/null || true
+        rm -f /tmp/game-rollback.sh
+        ok "队列整形已生效: ${QNOW:-未知} | 整形速率 ${RATE_KBIT}kbit（带宽 ${BW_IN}Mbps 的 95%）"
+        ok "连通性验证通过，已撤销自动回退"
+    else
+        warn "整形后连通性异常，正在回退..."
+        tc qdisc replace dev "$IFACE" root fq 2>/dev/null || true
+        err "已回退到 fq，队列整形未启用"
+        wait_key; return 1
+    fi
+
+    # ---- 持久化: 重启后自动重新应用（sysctl 会自动生效，tc 不会）----
+    if [ "$INIT" = "systemd" ]; then
+        cat > /etc/systemd/system/game-qdisc.service <<UNITEOF
+[Unit]
+Description=Game latency qdisc shaping (${QDISC_MODE} ${RATE_KBIT}kbit)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${HELPER}
+ExecStop=${HELPER_OFF}
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if systemctl enable game-qdisc.service >/dev/null 2>&1; then
+            ok "开机自启已启用: game-qdisc.service"
+        else
+            warn "game-qdisc.service 启用失败，重启后队列整形会丢失"
+        fi
+    elif [ "$INIT" = "openrc" ]; then
+        mkdir -p /etc/local.d
+        cat > /etc/local.d/game-qdisc.start <<'RCEOF'
+#!/bin/sh
+/usr/local/bin/game-qdisc.sh
+RCEOF
+        chmod +x /etc/local.d/game-qdisc.start
+        rc-update add local default >/dev/null 2>&1 || true
+        ok "开机自启已启用: /etc/local.d/game-qdisc.start"
+    else
+        warn "未识别 init 系统，队列整形重启后会丢失（sysctl 参数不受影响）"
+    fi
+
+    # ---- 可选: bufferbloat 实测 ----
+    echo
+    local DO_TEST
+    centered_read "是否做一次满载延迟验证（约 1MB 流量）? [y/N]" "$BY" DO_TEST
+    if [ "${DO_TEST:-n}" = "y" ] || [ "${DO_TEST:-n}" = "Y" ]; then
+        if command -v curl >/dev/null 2>&1; then
+            info "空载基线..."
+            local BASE LOADED
+            BASE=$(ping -c 5 -i 0.3 -W 2 1.1.1.1 2>/dev/null | awk -F'/' '/rtt|round-trip/{print $5}')
+            info "满载测试中（下行 1MB 同时 ping）..."
+            ( curl -s -o /dev/null --max-time 30 "https://speed.cloudflare.com/__down?bytes=1000000" >/dev/null 2>&1 & )
+            sleep 0.5
+            LOADED=$(ping -c 10 -i 0.3 -W 3 1.1.1.1 2>/dev/null | awk -F'/' '/rtt|round-trip/{print $5}')
+            sleep 4
+            ok "空载平均延迟: ${BASE:-n/a} ms"
+            ok "满载平均延迟: ${LOADED:-n/a} ms"
+            step "两者差距越小越好；差距超过 50ms 说明整形速率偏大，可下调带宽重跑"
+        else
+            warn "未安装 curl，跳过实测"
+        fi
+    fi
+
+    echo
+    ok "系统参数已写入 $GAME_CONF"
+    ok "带宽 ${BW_IN}Mbps | BDP ${BDP_BYTES}B | 默认缓冲 $((RMEM_DEF / 1024))KB | notsent_lowat $((NOTSENT / 1024))KB"
+    ok "队列: ${QNOW:-$QDISC_MODE} 整形 ${RATE_KBIT}kbit | 已持久化"
+    warn "若之后运行 PT / VLESS 优化，本项队列会被覆盖，需重新运行本项"
+    wait_key
+}
+
 # ===== qB 控制函数 =====
 qb_stop(){
     svc_stop qbittorrent-nox
@@ -2781,24 +3081,26 @@ main_menu() {
         show_banner
         mrow "1" "🔥" "PT 刷流优化"           "高并发 · 抢连接"     "$BG"
         mrow "2" "🌊" "VLESS 节点优化"         "低延迟 · 大带宽"     "$BC"
-        mrow "3" "💾" "qBittorrent 管理"       "安装 · 优化 · 备份"  "$BM"
-        mrow "4" "🐳" "Vertex 管理"            "安装 · 卸载"         "$BM"
-        mrow "5" "📁" "脚本目录"                "工具箱 · 重装 · 节点" "$BG"
-        mrow "6" "📊" "系统状态"               "实时信息"            "$BY"
-        mrow "7" "⚡" "机器性能测试"           "磁盘IO · 限速建议"    "$BY"
-        mrow "8" "🔄" "脚本自动更新"           "远程更新"            "$BY"
+        mrow "3" "🎮" "游戏加速优化"           "最低延迟 · 抗抖动"    "$BM"
+        mrow "4" "💾" "qBittorrent 管理"       "安装 · 优化 · 备份"  "$BM"
+        mrow "5" "🐳" "Vertex 管理"            "安装 · 卸载"         "$BM"
+        mrow "6" "📁" "脚本目录"                "工具箱 · 重装 · 节点" "$BG"
+        mrow "7" "📊" "系统状态"               "实时信息"            "$BY"
+        mrow "8" "⚡" "机器性能测试"           "磁盘IO · 限速建议"    "$BY"
+        mrow "9" "🔄" "脚本自动更新"           "远程更新"            "$BY"
         mrow2 "0" "🚪" "退出"                  "$W"
         panel "$C"
-        centered_read "请选择 (0-8)" "$BC" choice
+        centered_read "请选择 (0-9)" "$BC" choice
         case "$choice" in
             1) pt_opt ;;
             2) vless_opt ;;
-            3) qb_menu ;;
-            4) vertex_menu ;;
-            5) script_directory_menu ;;
-            6) sys_status ;;
-            7) speed_test ;;
-            8) update_script ;;
+            3) game_opt ;;
+            4) qb_menu ;;
+            5) vertex_menu ;;
+            6) script_directory_menu ;;
+            7) sys_status ;;
+            8) speed_test ;;
+            9) update_script ;;
             0) cntr "感谢使用 无界刷流优化工具箱 v3.1  ——— 🌊 WU JIE 🌊"; exit 0 ;;
             *) err "无效选择，请重新输入"; sleep 1 ;;
         esac
