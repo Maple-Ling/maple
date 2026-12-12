@@ -223,13 +223,13 @@ show_banner() {
         done
     fi
     echo
-    local title_str="无界刷流优化工具箱 v3.1  |  PT · VLESS · qB · Vertex"
+    local title_str="无界刷流优化工具箱 v3.1  |  PT · 代理 · 游戏 · qB"
     local t_len t_pad
     t_len=$(get_vis_len "$title_str")
     t_pad=$(( (w - t_len) / 2 ))
     [ "$t_pad" -lt 0 ] && t_pad=0
     printf "%${t_pad}s" ""
-    echo -e "${BG}无界刷流优化工具箱 v3.1${K}  ${DIM}|  PT · VLESS · qB · Vertex${K}"
+    echo -e "${BG}无界刷流优化工具箱 v3.1${K}  ${DIM}|  PT · 代理 · 游戏 · qB${K}"
     echo
     sysinfo_bar
     echo
@@ -474,50 +474,353 @@ apply_sysctl(){
         fi
     fi
 }
-
 # ============================================================
-#  [*] PT刷流优化 - 高并发 / 大吞吐 / 抢连接
+#  [*] 统一优化引擎 — 三档互斥: game / proxy / pt
+#      1) game  小带宽游戏  (<=100 Mbps) 延迟优先, cake 整形
+#      2) proxy 大带宽代理  (>100 Mbps)  吞吐优先, cake 不限速 AQM
+#      3) pt    PT 刷流                  抢种优先, fq 不整形, 高并发
+#  为什么必须互斥: root qdisc 与 /etc/sysctl.d 是全局唯一资源。旧版 PT/VLESS
+#  共用 99-auto-opt.conf、游戏用 99-game-opt.conf, 开机按文件名顺序加载,
+#  后加载者静默覆盖前者 -> 大缓冲被小缓冲压死, 两套还互抢 root qdisc。
+#  现在统一: 单一 sysctl 文件 + 单一 qos-qdisc.sh + 切换时先清后建,
+#  失败自动回滚到切换前快照。
 # ============================================================
-pt_opt() {
-    clear
-    show_submenu_banner "PT 刷流优化" "$BG"
-    step "优化目标: 抢种速度最大化 | 高并发连接 | 大吞吐带宽 | 稳定性"
-    info "写入 PT 专用 sysctl 参数..."
 
-    local CONNTRACK CT_PARAM
-    CONNTRACK=$(get_conntrack)
-    CT_PARAM=$(detect_conntrack)
+QOS_ROOT="${QOS_ROOT:-}"          # 非空 = 演练模式(只写文件, 不碰系统与服务)
+QOS_STATE="$QOS_ROOT/etc/qos-active"
+QOS_SYSDIR="$QOS_ROOT/etc/sysctl.d"
+QOS_BINDIR="$QOS_ROOT/usr/local/bin"
+QOS_UNITDIR="$QOS_ROOT/etc/systemd/system"
+QOS_LOCALD="$QOS_ROOT/etc/local.d"
+QOS_BKDIR="$QOS_ROOT/root/qos-backup"
+QOS_CUT=100                       # 小带宽游戏 / 大带宽代理 分界线(Mbps)
 
-    # ---- 缓冲/队列按内存分档: 1C2G 不该套用 256MB 单 socket 缓冲 ----
-    local RAM_MB BUF_MAX BACKLOG SOMAXCONN
-    RAM_MB=$(free -m 2>/dev/null | awk '/Mem:/ {print $2}')
-    [ -z "${RAM_MB:-}" ] && RAM_MB=1024
+qos_dry(){ [ -n "$QOS_ROOT" ]; }
+
+qos_pname(){
+    case "$1" in
+        game)  echo "🎮 小带宽游戏优化" ;;
+        proxy) echo "🌊 大带宽代理优化" ;;
+        pt)    echo "🚀 PT 刷流优化" ;;
+        *)     echo "未配置" ;;
+    esac
+}
+qos_pdesc(){
+    case "$1" in
+        game)  echo "延迟优先 · cake整形 · 小缓冲 · DSCP EF" ;;
+        proxy) echo "吞吐优先 · cake不限速AQM · 大缓冲 · DSCP EF" ;;
+        pt)    echo "抢种优先 · fq不整形 · 满缓冲 · 高并发" ;;
+        *)     echo "尚未选择任何优化档位" ;;
+    esac
+}
+qos_pcolor(){
+    case "$1" in game) echo "$BM" ;; proxy) echo "$BC" ;; pt) echo "$BG" ;; *) echo "$DIM" ;; esac
+}
+qos_cur(){ [ -r "$QOS_STATE" ] && sed -n 's/^PROFILE=//p' "$QOS_STATE" 2>/dev/null | head -1; }
+qos_sget(){ [ -r "$QOS_STATE" ] && sed -n "s/^${1}=//p" "$QOS_STATE" 2>/dev/null | head -1; }
+
+qos_iface(){ ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' | head -1; }
+qos_gw(){ ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}' | head -1; }
+qos_ram(){ local r; r=$(free -m 2>/dev/null | awk '/Mem:/{print $2}'); [ -z "${r:-}" ] && r=1024; echo "$r"; }
+
+# 单 socket 缓冲上限随内存档位走, 避免小内存机被单条连接吃爆
+qos_buf_cap(){
+    local r; r=$(qos_ram)
+    if   [ "$r" -le 1024 ]; then echo 16777216
+    elif [ "$r" -le 2048 ]; then echo 33554432
+    elif [ "$r" -le 4096 ]; then echo 67108864
+    else                         echo 134217728
+    fi
+}
+qos_ports(){
+    ss -lunp 2>/dev/null \
+      | grep -Ei 'sing-box|hysteria|xray|v2ray|tuic|naive|clash' \
+      | sed -n 's/.*:\([0-9][0-9]*\) .*/\1/p' | sort -un | tr '\n' ' '
+}
+# 每目标取 min、跨目标取中位数; anycast 会把 ping 打到近处节点,
+# 故按线路类型给下限兜底, 否则会算出远小于客户端真实 RTT 的值
+qos_rtt_auto(){
+    local line="$1" floor t a list=""
+    case "$line" in
+        cn2|gia|iplc|premium|optimized) floor=30 ;;
+        *) floor=80 ;;
+    esac
+    for t in 119.29.29.29 223.5.5.5 180.76.76.76 119.28.28.28 202.96.128.86 218.201.4.3; do
+        a=$(ping -c 5 -i 0.2 -W 2 "$t" 2>/dev/null | awk -F'= ' '/rtt|round-trip/{split($2,x,"/"); print x[1]}')
+        [ -n "$a" ] && list="$list $a"
+    done
+    set -- $list
+    if [ $# -eq 0 ]; then echo 40; return; fi
+    a=$(printf '%s\n' "$@" | sort -n | awk '{v[NR]=$1} END{printf "%.0f\n", v[int((NR+1)/2)]}')
+    [ "$a" -lt "$floor" ] && a=$floor
+    echo "$a"
+}
+# 小带宽: 缓冲 = (链路BDP + cake队列) x 2.5, 延迟由 cake rtt 兜底
+qos_calc_game(){
+    awk -v bw="$1" -v rtt="$2" -v lm="$(printf '%s' "$3" | tr 'A-Z' 'a-z')" 'BEGIN{
+        if (lm=="cn2"||lm=="gia"||lm=="iplc"||lm=="premium"||lm=="optimized") {pct=0.95; rf=1.35}
+        else {pct=0.90; rf=1.60}
+        rate=bw*1000*pct; if(rate<500) rate=500
+        bdp=bw*125000*rtt/1000; if(bdp<8192) bdp=8192
+        cr=rtt*rf; if(cr<20) cr=20; if(cr>200) cr=200; cr=int(cr+0.5)
+        q=rate*cr/8; need=bdp+q
+        mx=int(need*2.5); if(mx<65536) mx=65536; if(mx>4194304) mx=4194304
+        de=int(mx/4); if(de<4096) de=4096; if(de>mx) de=mx
+        ns=int(bdp*1.5); if(ns<16384) ns=16384; if(ns>262144) ns=262144
+        printf "RATE=%d BDP=%d CAKE_RTT=%d QUEUE=%d NEED=%d RMEM_MAX=%d RMEM_DEF=%d NOTSENT=%d PCT=%d\n", int(rate),int(bdp),cr,int(q),int(need),mx,de,int(ns),pct*100
+    }'
+}
+# 大带宽: 不整形, 缓冲只需容纳链路BDP, 但受内存档位封顶
+qos_calc_proxy(){
+    awk -v bw="$1" -v rtt="$2" -v cap="$3" 'BEGIN{
+        bdp=bw*125000*rtt/1000; if(bdp<16384) bdp=16384
+        need=bdp*2
+        mx=int(need); if(mx>cap) mx=cap; if(mx<262144) mx=262144
+        de=int(mx/4); if(de<65536) de=65536; if(de>mx) de=mx
+        ns=int(bdp/2); if(ns<262144) ns=262144; if(ns>8388608) ns=8388608
+        printf "BDP=%d NEED=%d RMEM_MAX=%d RMEM_DEF=%d NOTSENT=%d\n", int(bdp),int(need),mx,de,int(ns)
+    }'
+}
+
+qos_snapshot(){
+    local ts d
+    ts=$(date '+%Y%m%d-%H%M%S'); d="$QOS_BKDIR/$ts"
+    mkdir -p "$d" 2>/dev/null || return 1
+    cp -a "$QOS_STATE" "$d/qos-active" 2>/dev/null
+    cp -a "$QOS_SYSDIR/99-qos.conf" "$d/" 2>/dev/null
+    cp -a "$QOS_BINDIR/qos-qdisc.sh" "$QOS_BINDIR/qos-dscp.sh" "$d/" 2>/dev/null
+    cp -a "$QOS_UNITDIR/qos-qdisc.service" "$QOS_UNITDIR/qos-dscp.service" "$d/" 2>/dev/null
+    echo "$d"
+}
+qos_restore(){
+    local d="$1" u
+    [ -d "$d" ] || return 1
+    step "回滚: 从 $d 恢复"
+    cp -a "$d/qos-active" "$QOS_STATE" 2>/dev/null
+    cp -a "$d/99-qos.conf" "$QOS_SYSDIR/" 2>/dev/null
+    cp -a "$d/qos-qdisc.sh" "$QOS_BINDIR/" 2>/dev/null
+    cp -a "$d/qos-dscp.sh" "$QOS_BINDIR/" 2>/dev/null
+    cp -a "$d/qos-qdisc.service" "$QOS_UNITDIR/" 2>/dev/null
+    cp -a "$d/qos-dscp.service" "$QOS_UNITDIR/" 2>/dev/null
+    qos_dry && return 0
+    svc_reload
+    sysctl --system >/dev/null 2>&1
+    for u in qos-qdisc qos-dscp; do
+        [ -f "$QOS_UNITDIR/$u.service" ] && systemctl restart "$u" >/dev/null 2>&1
+    done
+    return 0
+}
+qos_clean(){
+    step "清理旧配置(三档互斥, 先清后建)"
+    local f u
+    for f in "$QOS_SYSDIR/99-auto-opt.conf" "$QOS_SYSDIR/99-game-opt.conf" "$QOS_SYSDIR/99-game-qos.conf"; do
+        [ -f "$f" ] && mv -f "$f" "$f.disabled" && step "  停用旧 sysctl: $f"
+    done
+    rm -f "$QOS_SYSDIR/99-qos.conf" 2>/dev/null
+    for u in game-qdisc game-dscp game-qos-qdisc game-qos-dscp; do
+        if ! qos_dry && systemctl list-unit-files 2>/dev/null | grep -q "^${u}\.service"; then
+            svc_stop "$u" >/dev/null 2>&1; svc_disable "$u" >/dev/null 2>&1
+            step "  停用旧服务: ${u}.service"
+        fi
+        rm -f "$QOS_UNITDIR/${u}.service" 2>/dev/null
+    done
+    for f in "$QOS_BINDIR/game-qdisc.sh" "$QOS_BINDIR/game-dscp.sh" \
+             "$QOS_BINDIR/game-qdisc-off.sh" "$QOS_BINDIR/game-qos-qdisc.sh" \
+             "$QOS_BINDIR/game-qos-dscp.sh"; do
+        [ -f "$f" ] && mv -f "$f" "$f.pre-qos" && step "  留档旧脚本: $f"
+    done
+    rm -f "$QOS_BINDIR/qos-qdisc.sh" "$QOS_BINDIR/qos-dscp.sh" 2>/dev/null
+    if ! qos_dry && command -v nft >/dev/null 2>&1; then
+        nft delete table inet game_qos 2>/dev/null
+        nft delete table inet qos 2>/dev/null
+    fi
+    rm -f "$QOS_LOCALD/game-qdisc.start" "$QOS_LOCALD/qos.start" 2>/dev/null
+    qos_dry || svc_reload
+    return 0
+}
+# 生成的启动脚本: 参数已固化, 开机直接照搬, 不再依赖任何外部状态解析
+qos_write_qdisc(){
+    local q="$1" prof="$2" f="$QOS_BINDIR/qos-qdisc.sh"
+    cat > "$f" <<EOF
+#!/bin/sh
+# 由 wujie.sh 生成 — 档位: ${prof}
+# qdisc: ${q}
+IFACE=\$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i=="dev") print \$(i+1)}' | head -1)
+[ -z "\$IFACE" ] && IFACE=\$(ip -o link show 2>/dev/null | awk -F': ' '{print \$2}' | cut -d'@' -f1 | grep -vE '^lo\$' | head -1)
+[ -z "\$IFACE" ] && exit 1
+modprobe sch_cake 2>/dev/null || true
+[ -d /sys/module/sch_cake ] || true
+tc qdisc replace dev "\$IFACE" root ${q} 2>/dev/null && exit 0
+tc qdisc replace dev "\$IFACE" root fq_codel 2>/dev/null || true
+exit 0
+EOF
+    chmod +x "$f"
+}
+qos_write_dscp(){
+    local ports="$1" p rules="" f="$QOS_BINDIR/qos-dscp.sh"
+    for p in $ports; do
+        rules="$rules
+nft add rule inet qos post udp sport $p ip dscp set ef counter comment \"ef-$p\"
+nft add rule inet qos post udp sport $p ip6 dscp set ef counter comment \"ef6-$p\""
+    done
+    cat > "$f" <<EOF
+#!/bin/sh
+# 由 wujie.sh 生成 — 把加速器出向 UDP 流量标 DSCP EF, 让 cake diffserv4 真正分流
+command -v nft >/dev/null 2>&1 || exit 0
+nft delete table inet qos 2>/dev/null
+nft add table inet qos
+nft add chain inet qos post '{ type filter hook postrouting priority mangle; policy accept; }'
+${rules}
+exit 0
+EOF
+    chmod +x "$f"
+}
+qos_write_units(){
+    local prof="$1" has_dscp="$2"
+    cat > "$QOS_UNITDIR/qos-qdisc.service" <<EOF
+[Unit]
+Description=qos qdisc ($(qos_pname "$prof"))
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$QOS_BINDIR/qos-qdisc.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    if [ "$has_dscp" = 1 ]; then
+        cat > "$QOS_UNITDIR/qos-dscp.service" <<EOF
+[Unit]
+Description=qos DSCP EF marking
+After=network-online.target qos-qdisc.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$QOS_BINDIR/qos-dscp.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    else
+        rm -f "$QOS_UNITDIR/qos-dscp.service" 2>/dev/null
+    fi
+}
+qos_activate(){
+    local conf="$QOS_SYSDIR/99-qos.conf" has_dscp="$1" u
+    if qos_dry; then step "(演练模式) 未应用到系统"; return 0; fi
+    apply_sysctl "$conf"
+    systemctl enable qos-qdisc >/dev/null 2>&1
+    systemctl restart qos-qdisc >/dev/null 2>&1
+    if [ "$has_dscp" = 1 ]; then
+        systemctl enable qos-dscp >/dev/null 2>&1
+        systemctl restart qos-dscp >/dev/null 2>&1
+    else
+        systemctl disable qos-dscp >/dev/null 2>&1
+    fi
+    return 0
+}
+
+# ---------------- 三个档位的具体实现 ----------------
+qos_apply_game(){
+    local BW="$1" RTT="$2" LINE="$3"
+    local RATE BDP CAKE_RTT QUEUE NEED RMEM_MAX RMEM_DEF NOTSENT PCT
+    eval "$(qos_calc_game "$BW" "$RTT" "$LINE")"
+    local ports pcount=0
+    ports=$(qos_ports)
+    [ -n "$ports" ] && pcount=$(printf '%s\n' $ports | grep -c .)
+    mkdir -p "$QOS_SYSDIR" "$QOS_BINDIR" "$QOS_UNITDIR" 2>/dev/null
+
+    cat > "$QOS_SYSDIR/99-qos.conf" <<EOF
+# ===== 99-qos.conf — 由 wujie.sh 生成 $(date '+%Y-%m-%d %H:%M') =====
+# 档位: game 小带宽游戏优化
+# 带宽 ${BW}Mbps | RTT ${RTT}ms | 线路 ${LINE}(整形${PCT}%) | BDP ${BDP}B
+# 缓冲 = (链路BDP ${BDP} + cake队列 ${QUEUE}) x 2.5 -> ${RMEM_MAX}B
+# 延迟由 cake rtt ${CAKE_RTT}ms 兜底, 故缓冲放大不会造成 bufferbloat
+net.core.rmem_max = ${RMEM_MAX}
+net.core.wmem_max = ${RMEM_MAX}
+net.ipv4.tcp_rmem = 4096 ${RMEM_DEF} ${RMEM_MAX}
+net.ipv4.tcp_wmem = 4096 ${RMEM_DEF} ${RMEM_MAX}
+net.ipv4.tcp_notsent_lowat = ${NOTSENT}
+net.ipv4.tcp_congestion_control = bbr
+net.core.default_qdisc = cake
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.core.somaxconn = 8192
+EOF
+    qos_write_qdisc "cake bandwidth ${RATE}kbit diffserv4 triple-isolate nonat nowash rtt ${CAKE_RTT}ms split-gso" game
+    if [ "$pcount" -gt 0 ]; then qos_write_dscp "$ports"; qos_write_units game 1
+    else qos_write_units game 0; fi
+    qos_activate "$([ "$pcount" -gt 0 ] && echo 1 || echo 0)"
+    ok "档位 game 已生成: ${RATE}kbit / rtt ${CAKE_RTT}ms / 缓冲 ${RMEM_MAX}B / DSCP $([ "$pcount" -gt 0 ] && echo "${pcount}个端口" || echo 未配置)"
+    return 0
+}
+qos_apply_proxy(){
+    local BW="$1" RTT="$2"
+    local BDP NEED RMEM_MAX RMEM_DEF NOTSENT
+    eval "$(qos_calc_proxy "$BW" "$RTT" "$(qos_buf_cap)")"
+    local ports pcount=0
+    ports=$(qos_ports)
+    [ -n "$ports" ] && pcount=$(printf '%s\n' $ports | grep -c .)
+    mkdir -p "$QOS_SYSDIR" "$QOS_BINDIR" "$QOS_UNITDIR" 2>/dev/null
+
+    cat > "$QOS_SYSDIR/99-qos.conf" <<EOF
+# ===== 99-qos.conf — 由 wujie.sh 生成 $(date '+%Y-%m-%d %H:%M') =====
+# 档位: proxy 大带宽代理优化
+# 带宽 ${BW}Mbps | RTT ${RTT}ms | BDP ${BDP}B | 内存档位 $(qos_ram)MB
+# 不整形: 队列交给 cake 的 AQM, 缓冲 = BDP x 2 (受内存档位封顶)
+net.core.rmem_max = ${RMEM_MAX}
+net.core.wmem_max = ${RMEM_MAX}
+net.ipv4.tcp_rmem = 4096 ${RMEM_DEF} ${RMEM_MAX}
+net.ipv4.tcp_wmem = 4096 ${RMEM_DEF} ${RMEM_MAX}
+net.ipv4.tcp_notsent_lowat = ${NOTSENT}
+net.ipv4.tcp_congestion_control = bbr
+net.core.default_qdisc = cake
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.core.somaxconn = 32768
+net.ipv4.tcp_max_syn_backlog = 32768
+net.core.netdev_max_backlog = 32768
+net.core.optmem_max = 65536
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.ip_local_port_range = 10240 65535
+net.ipv4.tcp_fastopen = 3
+EOF
+    qos_write_qdisc "cake diffserv4 triple-isolate nonat nowash split-gso" proxy
+    if [ "$pcount" -gt 0 ]; then qos_write_dscp "$ports"; qos_write_units proxy 1
+    else qos_write_units proxy 0; fi
+    qos_activate "$([ "$pcount" -gt 0 ] && echo 1 || echo 0)"
+    ok "档位 proxy 已生成: 不限速AQM / BDP ${BDP}B / 缓冲 ${RMEM_MAX}B / DSCP $([ "$pcount" -gt 0 ] && echo "${pcount}个端口" || echo 未配置)"
+    return 0
+}
+qos_apply_pt(){
+    local CONNTRACK CT_PARAM CT_BLOCK="" RAM_MB BUF_MAX BACKLOG SOMAXCONN
+    RAM_MB=$(qos_ram)
     if   [ "$RAM_MB" -le 1024 ]; then BUF_MAX=16777216;  BACKLOG=16384;  SOMAXCONN=8192
     elif [ "$RAM_MB" -le 2048 ]; then BUF_MAX=33554432;  BACKLOG=32768;  SOMAXCONN=16384
     elif [ "$RAM_MB" -le 4096 ]; then BUF_MAX=67108864;  BACKLOG=65536;  SOMAXCONN=32768
     else                              BUF_MAX=134217728; BACKLOG=131072; SOMAXCONN=65535
     fi
-
-    # ---- conntrack: 模块不可用时绝不写入，否则 sysctl -p 整段报错 ----
-    local CT_BLOCK=""
-    if [ -n "$CT_PARAM" ]; then
+    CONNTRACK=$(get_conntrack)
+    CT_PARAM=$(detect_conntrack)
+    if [ -n "${CT_PARAM:-}" ]; then
         CT_BLOCK="net.netfilter.nf_conntrack_max = ${CONNTRACK}"
     else
-        warn "未检测到 nf_conntrack 模块，跳过 conntrack 参数"
+        warn "未检测到 nf_conntrack 模块, 跳过 conntrack 参数"
     fi
+    mkdir -p "$QOS_SYSDIR" "$QOS_BINDIR" "$QOS_UNITDIR" 2>/dev/null
 
-    if [ -f "$CONFIG_FILE" ]; then
-        warn "将覆盖已有配置: $CONFIG_FILE（PT 与 VLESS 共用此文件）"
-    fi
-
-cat > "$CONFIG_FILE" <<SYSEOF
-# ============================================================
-#  PT 刷流优化 - 高并发 / 大吞吐 / 抢连接 / 双栈
-#  核心: 连接数最大化 + 收发缓冲区拉满 + 抢种加速 + 内核调优
-#  本文件由 wujie.sh 自动生成，内存档位: ${RAM_MB}MB
-# ============================================================
+    cat > "$QOS_SYSDIR/99-qos.conf" <<EOF
+# ===== 99-qos.conf — 由 wujie.sh 生成 $(date '+%Y-%m-%d %H:%M') =====
+# 档位: pt PT 刷流优化 — 高并发 / 大吞吐 / 抢连接 / 双栈
+# 内存档位: ${RAM_MB}MB | 单 socket 缓冲上限: ${BUF_MAX}
+# 注意: 本档位不整形、不标 DSCP —— 整形会砍抢种吞吐, EF 会把 seeding
+#       流量灌进低延迟队列反而挤掉交互流量
 fs.file-max = 2097152
-# 种子目录监控 / 日志跟随，默认 8K 量级在多任务下容易耗尽
 fs.inotify.max_user_watches = 524288
 fs.inotify.max_user_instances = 512
 net.core.rmem_max = ${BUF_MAX}
@@ -529,15 +832,12 @@ net.ipv4.tcp_wmem = 4096 131072 ${BUF_MAX}
 net.core.netdev_max_backlog = ${BACKLOG}
 net.core.somaxconn = ${SOMAXCONN}
 net.ipv4.tcp_max_syn_backlog = ${SOMAXCONN}
-# TIME_WAIT 桶上限: 随内存档位调整，过大会吃内核内存
 net.ipv4.tcp_max_tw_buckets = 131072
-# TIME_WAIT 复用: 1=全局生效 (2 仅回环，对 PT 无效)
 net.ipv4.tcp_tw_reuse = 1
-# 出站端口范围扩大，避免高并发下端口耗尽
 net.ipv4.ip_local_port_range = 10240 65535
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
-# tcp_notsent_lowat 故意不设: 内核默认不限，设小会压制发送吞吐
+# tcp_notsent_lowat 故意不设: 设小会压制发送吞吐
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_keepalive_time = 60
 net.ipv4.tcp_keepalive_intvl = 3
@@ -546,9 +846,7 @@ net.ipv4.tcp_congestion_control = bbr
 net.core.default_qdisc = fq
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_window_scaling = 1
-# 单 socket 辅助数据(控制消息)缓冲上限，默认 20KB 在多连接下偏小
 net.core.optmem_max = 65536
-# 每轮 NAPI 软中断最多处理的包数 / 时间片，高 PPS 下 300 偏小
 net.core.netdev_budget = 600
 net.core.netdev_budget_usecs = 8000
 ${CT_BLOCK}
@@ -558,426 +856,163 @@ vm.dirty_ratio = 15
 vm.swappiness = 5
 vm.dirty_expire_centisecs = 300
 vm.dirty_writeback_centisecs = 100
-# 降低 dentry/inode 缓存回收压力，PT 海量小文件场景收益明显
 vm.vfs_cache_pressure = 50
 
-# IPv6 双栈支持 — 无 V6 的机器自动忽略，有 V6 的优化
+# IPv6 双栈支持 — 无 V6 的机器自动忽略
 net.ipv6.conf.all.accept_ra = 1
 net.ipv6.conf.default.accept_ra = 1
 net.ipv6.conf.all.use_tempaddr = 0
-SYSEOF
-
-    apply_sysctl "$CONFIG_FILE"
-    echo
-    ok "系统参数已写入 $CONFIG_FILE"
-    ok "TCP缓冲区: $((BUF_MAX / 1048576))MB | backlog: ${BACKLOG} | conntrack: ${CONNTRACK}"
-    ok "抢种加速: 已启用 | BBR拥塞控制: 已启用 | 低延迟调优: 已启用"
-    wait_key
+EOF
+    qos_write_qdisc "fq" pt
+    qos_write_units pt 0
+    qos_activate 0
+    ok "档位 pt 已生成: fq不整形 / 缓冲 $((BUF_MAX / 1048576))MB / backlog ${BACKLOG} / conntrack ${CONNTRACK}"
+    return 0
 }
 
-# ============================================================
-#  [~] VLESS/Reality/Hysteria2 优化 - 低延迟 / 稳定性 / 低波动
-# ============================================================
-vless_opt() {
-    clear
-    show_submenu_banner "VLESS 节点优化" "$BC"
-    step "优化目标: 低延迟稳定 | UDP优化 | 跑满10G/100G带宽 | 抖动最小化"
-    info "写入 VLESS 专用 sysctl 参数..."
-
-    local CONNTRACK CT_PARAM
-    CONNTRACK=$(get_conntrack)
-    CT_PARAM=$(detect_conntrack)
-
-    # ---- 代理场景连接数远低于 PT，缓冲档位整体下调 ----
-    local RAM_MB BUF_MAX BACKLOG SOMAXCONN
-    RAM_MB=$(free -m 2>/dev/null | awk '/Mem:/ {print $2}')
-    [ -z "${RAM_MB:-}" ] && RAM_MB=1024
-    if   [ "$RAM_MB" -le 1024 ]; then BUF_MAX=16777216;  BACKLOG=8192;  SOMAXCONN=8192
-    elif [ "$RAM_MB" -le 2048 ]; then BUF_MAX=33554432;  BACKLOG=16384; SOMAXCONN=16384
-    elif [ "$RAM_MB" -le 4096 ]; then BUF_MAX=67108864;  BACKLOG=32768; SOMAXCONN=32768
-    else                              BUF_MAX=134217728; BACKLOG=65536; SOMAXCONN=65535
-    fi
-
-    local CT_BLOCK=""
-    if [ -n "$CT_PARAM" ]; then
-        CT_BLOCK="net.netfilter.nf_conntrack_max = ${CONNTRACK}"
-    else
-        warn "未检测到 nf_conntrack 模块，跳过 conntrack 参数"
-    fi
-
-    if [ -f "$CONFIG_FILE" ]; then
-        warn "将覆盖已有配置: $CONFIG_FILE（PT 与 VLESS 共用此文件）"
-    fi
-
-cat > "$CONFIG_FILE" <<SYSEOF
-# ============================================================
-#  VLESS/Reality/Hysteria2 优化 - 低延迟 / 长连接 / 双栈
-#  适用: Xray | sing-box | Reality | Hysteria2
-#  核心: 延迟最小化 + UDP优化 + 带宽最大化 + 抖动控制
-#  本文件由 wujie.sh 自动生成，内存档位: ${RAM_MB}MB
-# ============================================================
-fs.file-max = 2097152
-# 日志跟随 / 配置热加载监控，默认 8K 量级偏小
-fs.inotify.max_user_watches = 524288
-fs.inotify.max_user_instances = 512
-net.core.rmem_max = ${BUF_MAX}
-net.core.wmem_max = ${BUF_MAX}
-net.core.rmem_default = 524288
-net.core.wmem_default = 524288
-net.ipv4.tcp_rmem = 4096 262144 ${BUF_MAX}
-net.ipv4.tcp_wmem = 4096 131072 ${BUF_MAX}
-net.core.netdev_max_backlog = ${BACKLOG}
-net.core.somaxconn = ${SOMAXCONN}
-# 半连接(SYN)队列必须 >= somaxconn，否则高并发接入时 SYN 先被丢
-net.ipv4.tcp_max_syn_backlog = ${SOMAXCONN}
-# TIME_WAIT 桶上限，代理短连接多，内核默认 8K 量级偏小
-net.ipv4.tcp_max_tw_buckets = 65536
-# 3 = 客户端与服务端同时启用 TFO，重连省一个 RTT
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_fin_timeout = 15
-# 代理长连接保活：常见 NAT 超时 120s，60s 探测可在断连前保活
-net.ipv4.tcp_keepalive_time = 60
-net.ipv4.tcp_keepalive_intvl = 10
-net.ipv4.tcp_keepalive_probes = 3
-net.ipv4.tcp_early_retrans = 3
-net.ipv4.tcp_recovery = 1
-net.ipv4.tcp_congestion_control = bbr
-# BBR 官方推荐配 fq，不是 fq_codel
-net.core.default_qdisc = fq
-net.ipv4.tcp_window_scaling = 1
-# 单 socket 辅助数据(控制消息)缓冲上限，默认 20KB 在多连接下偏小
-net.core.optmem_max = 65536
-# 每轮 NAPI 软中断最多处理的包数 / 时间片，高 PPS 下 300 偏小
-net.core.netdev_budget = 600
-net.core.netdev_budget_usecs = 8000
-# TIME_WAIT 复用，代理短连接多
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.ip_local_port_range = 10240 65535
-${CT_BLOCK}
-
-vm.swappiness = 5
-vm.dirty_background_ratio = 3
-vm.dirty_ratio = 15
-vm.dirty_expire_centisecs = 300
-vm.dirty_writeback_centisecs = 100
-# 降低 dentry/inode 缓存回收压力，频繁查配置/解析域名时收益明显
-vm.vfs_cache_pressure = 50
-
-# IPv6 双栈支持 — 无 V6 的机器自动忽略，有 V6 的优化
-net.ipv6.conf.all.accept_ra = 1
-net.ipv6.conf.default.accept_ra = 1
-net.ipv6.conf.all.use_tempaddr = 0
-SYSEOF
-
-    apply_sysctl "$CONFIG_FILE"
-    echo
-    ok "系统参数已写入 $CONFIG_FILE"
-    ok "BBR拥塞控制: 已启用 | fq队列(pacing): 已启用"
-    ok "低延迟: 已优化 | 长连接保活: 60s | 抖动控制: 已优化"
-    wait_key
-}
-
-# ============================================================
-#  [3] 游戏加速优化 - 最低延迟 / 抗抖动 / 抗 QoS / 小带宽友好
-# ============================================================
-game_opt() {
-    clear
-    show_submenu_banner "游戏加速优化" "$BM"
-    step "优化目标: 延迟最小化 | 抖动抑制 | 抗 QoS | 防跑满触发商家限制"
-    info "写入独立配置文件，不覆盖 PT / VLESS 优化"
-
-    # ---- 依赖: tc ----
-    if ! command -v tc >/dev/null 2>&1; then
-        warn "缺少 tc，尝试安装 iproute2"
-        case "$OS_TYPE" in
-            debian) apt-get install -y iproute2 >/dev/null 2>&1 || true ;;
-            alpine) apk add --no-cache iproute2 >/dev/null 2>&1 || true ;;
-        esac
-    fi
-    if ! command -v tc >/dev/null 2>&1; then
-        err "tc 不可用，无法做队列整形，已中止"
-        wait_key; return 1
-    fi
-
-    # ---- 网卡识别: 以默认路由所在网卡为准 ----
-    local IFACE
-    IFACE=$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' | head -1)
-    if [ -z "$IFACE" ]; then
-        IFACE=$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -vE '^lo$' | head -1)
-    fi
-    if [ -z "$IFACE" ] || [ ! -e "/sys/class/net/$IFACE" ]; then
-        err "未识别到可用网卡，已中止"
-        wait_key; return 1
-    fi
-    info "目标网卡: $IFACE"
-
-    # ---- 带宽: VPS 链路速率常虚标(显示 10G 实际 3M)，必须以商家标称为准 ----
-    local LINK_SPEED="" DEF_BW=""
-    if [ -r "/sys/class/net/$IFACE/speed" ]; then
-        LINK_SPEED=$(cat "/sys/class/net/$IFACE/speed" 2>/dev/null)
-        case "$LINK_SPEED" in ''|*[!0-9]*) LINK_SPEED="" ;; esac
-    fi
-    if [ -n "$LINK_SPEED" ] && [ "$LINK_SPEED" -gt 0 ]; then
-        DEF_BW=$((LINK_SPEED / 1000))
-    fi
-    step "链路速率(仅供参考): ${DEF_BW:-未知} Mbps — VPS 普遍虚标，请填商家标称值"
-    local BW_IN
-    centered_read "本机实际上行带宽 Mbps（回车默认 ${DEF_BW:-100}）" "$BC" BW_IN
-    [ -z "${BW_IN:-}" ] && BW_IN=${DEF_BW:-100}
-    case "$BW_IN" in ''|*[!0-9]*) err "带宽必须为整数，已中止"; wait_key; return 1 ;; esac
-    [ "$BW_IN" -lt 1 ] && BW_IN=1
-
-    local RTT_IN
-    centered_read "预期往返延迟 ms（回车默认 200，跨境常用）" "$BC" RTT_IN
-    [ -z "${RTT_IN:-}" ] && RTT_IN=200
-    case "$RTT_IN" in ''|*[!0-9]*) RTT_IN=200 ;; esac
-    [ "$RTT_IN" -lt 5 ] && RTT_IN=5
-
-    # ---- 按 BDP 计算缓冲: 过大会 bufferbloat，过小会限速 ----
-    local RATE_KBIT BDP_BYTES RMEM_DEF RMEM_MAX NOTSENT
-    RATE_KBIT=$(( BW_IN * 950 ))                       # 整形到 95%，永不顶满商家限速
-    [ "$RATE_KBIT" -lt 500 ] && RATE_KBIT=500
-    BDP_BYTES=$(( BW_IN * 125000 * RTT_IN / 1000 ))    # 带宽 x RTT
-    [ "$BDP_BYTES" -lt 16384 ] && BDP_BYTES=16384
-
-    RMEM_DEF=$(( BDP_BYTES * 2 ))
-    [ "$RMEM_DEF" -lt 65536 ]   && RMEM_DEF=65536
-    [ "$RMEM_DEF" -gt 1048576 ] && RMEM_DEF=1048576
-    RMEM_MAX=$(( BDP_BYTES * 8 ))
-    [ "$RMEM_MAX" -lt 262144 ]  && RMEM_MAX=262144
-    [ "$RMEM_MAX" -gt 16777216 ] && RMEM_MAX=16777216
-    NOTSENT=$BDP_BYTES
-    [ "$NOTSENT" -lt 16384 ] && NOTSENT=16384
-
-    # ---- 全局 UDP 内存与 backlog 按内存分档 ----
-    local RAM_MB UDPMEM BACKLOG SOMAXCONN
-    RAM_MB=$(free -m 2>/dev/null | awk '/Mem:/ {print $2}')
-    [ -z "${RAM_MB:-}" ] && RAM_MB=1024
-    if   [ "$RAM_MB" -le 1024 ]; then UDPMEM="32768 43690 65536";   BACKLOG=2048;  SOMAXCONN=2048
-    elif [ "$RAM_MB" -le 2048 ]; then UDPMEM="43690 58254 87381";   BACKLOG=4096;  SOMAXCONN=4096
-    elif [ "$RAM_MB" -le 4096 ]; then UDPMEM="65536 87381 131072";  BACKLOG=8192;  SOMAXCONN=8192
-    else                              UDPMEM="131072 174762 262144"; BACKLOG=16384; SOMAXCONN=16384
-    fi
-
-    local CONNTRACK CT_PARAM CT_BLOCK=""
-    CONNTRACK=$(get_conntrack)
-    CT_PARAM=$(detect_conntrack)
-    if [ -n "$CT_PARAM" ]; then
-        CT_BLOCK="net.netfilter.nf_conntrack_max = ${CONNTRACK}"
-    else
-        warn "未检测到 nf_conntrack 模块，跳过 conntrack 参数"
-    fi
-
-    local GAME_CONF="/etc/sysctl.d/99-game-opt.conf"
-    info "写入 $GAME_CONF ..."
-
-cat > "$GAME_CONF" <<SYSEOF
-# ============================================================
-#  游戏加速优化 - 最低延迟 / 抗抖动 / 抗 QoS / 小带宽友好
-#  本文件由 wujie.sh 自动生成，与 PT / VLESS 优化互不覆盖
-#  带宽: ${BW_IN} Mbps | 预期RTT: ${RTT_IN} ms | BDP: ${BDP_BYTES} 字节
-#  内存档位: ${RAM_MB}MB
-# ============================================================
-
-# ---- 缓冲区按 BDP 设定 ----
-# 缓冲区远超 BDP 不会提速，只会让包在队列里排队 → bufferbloat → 延迟飙升
-net.core.rmem_default = ${RMEM_DEF}
-net.core.wmem_default = ${RMEM_DEF}
-net.core.rmem_max = ${RMEM_MAX}
-net.core.wmem_max = ${RMEM_MAX}
-net.ipv4.tcp_rmem = 4096 ${RMEM_DEF} ${RMEM_MAX}
-net.ipv4.tcp_wmem = 4096 ${RMEM_DEF} ${RMEM_MAX}
-
-# ---- 小包低延迟: 游戏/TUIC/Hysteria2 都是纯 UDP 小包 ----
-# udp_rmem_min/udp_wmem_min 保证小 UDP socket 不会被系统压到极低缓冲
-net.ipv4.udp_rmem_min = 16384
-net.ipv4.udp_wmem_min = 16384
-net.ipv4.udp_mem = ${UDPMEM}
-
-# ---- 未发送数据上限 = 1x BDP，避免发送队列堆积 ----
-net.ipv4.tcp_notsent_lowat = ${NOTSENT}
-
-# ---- 队列: cake 做整形+公平调度，抗 bufferbloat 优于 fq ----
-net.core.default_qdisc = cake
-net.core.netdev_max_backlog = ${BACKLOG}
-net.core.somaxconn = ${SOMAXCONN}
-net.ipv4.tcp_max_syn_backlog = ${SOMAXCONN}
-# 每轮软中断处理量调小: 单核 VPS 上降低收包延迟
-net.core.netdev_budget = 300
-net.core.netdev_budget_usecs = 2000
-
-# ---- 拥塞控制 ----
-net.ipv4.tcp_congestion_control = bbr
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_early_retrans = 3
-net.ipv4.tcp_recovery = 1
-
-# ---- 抗 QoS / 抗干扰 ----
-# MTU 探测: 跨境链路 MTU 不一致时自动降包长，避免黑洞
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_window_scaling = 1
-# 早期解复用，省一次协议栈查找，微秒级但免费
-net.ipv4.tcp_early_demux = 1
-net.ipv4.udp_early_demux = 1
-net.ipv4.ip_local_port_range = 10240 65535
-
-# ---- NAT 保活: 运营商 NAT 表 30-120s 超时，60s 探测可保住长连接 ----
-net.ipv4.tcp_keepalive_time = 60
-net.ipv4.tcp_keepalive_intvl = 10
-net.ipv4.tcp_keepalive_probes = 3
-net.ipv4.tcp_fin_timeout = 15
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_max_tw_buckets = 32768
-
-net.core.optmem_max = 65536
-fs.file-max = 524288
-${CT_BLOCK}
-
-vm.swappiness = 10
-vm.dirty_background_ratio = 5
-vm.dirty_ratio = 15
-vm.vfs_cache_pressure = 100
-
-# IPv6 双栈（无 V6 的机器自动忽略）
-net.ipv6.conf.all.accept_ra = 1
-net.ipv6.conf.default.accept_ra = 1
-net.ipv6.conf.all.use_tempaddr = 0
-SYSEOF
-
-    apply_sysctl "$GAME_CONF"
-    echo
-
-    # ---- 队列整形: 带看门狗，90 秒内网络不通则自动回退 fq ----
-    local HELPER="/usr/local/bin/game-qdisc.sh"
-    local QDISC_MODE="fq_codel"
-    modprobe sch_cake 2>/dev/null || true
-    if [ -d /sys/module/sch_cake ] || modprobe -n sch_cake >/dev/null 2>&1; then
-        QDISC_MODE="cake"
-    fi
-
-    cat > "$HELPER" <<HELPEOF
-#!/bin/sh
-# 由 wujie.sh 游戏加速优化生成 — 应用低延迟队列整形
-IFACE=\$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i=="dev") print \$(i+1)}' | head -1)
-[ -z "\$IFACE" ] && IFACE=\$(ip -o link show 2>/dev/null | awk -F': ' '{print \$2}' | cut -d'@' -f1 | grep -vE '^lo\$' | head -1)
-[ -z "\$IFACE" ] && exit 1
-modprobe sch_cake 2>/dev/null || true
-# cake: 整形到 ${RATE_KBIT}kbit（约带宽 95%），diffserv4 给游戏小包高优先级
-if tc qdisc replace dev "\$IFACE" root cake bandwidth ${RATE_KBIT}kbit diffserv4 2>/dev/null; then
-    exit 0
-fi
-tc qdisc replace dev "\$IFACE" root fq_codel 2>/dev/null || true
-exit 0
-HELPEOF
-    chmod +x "$HELPER"
-
-    local HELPER_OFF="/usr/local/bin/game-qdisc-off.sh"
-    cat > "$HELPER_OFF" <<'OFFEOF'
-#!/bin/sh
-# 由 wujie.sh 生成 — 停止队列整形，恢复内核默认 fq
-IFACE=$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' | head -1)
-[ -z "$IFACE" ] && IFACE=$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -vE '^lo$' | head -1)
-[ -z "$IFACE" ] && exit 0
-tc qdisc replace dev "$IFACE" root fq 2>/dev/null || true
-exit 0
-OFFEOF
-    chmod +x "$HELPER_OFF"
-
-    # 看门狗: 先起定时回退，验证通过后再撤销
-    cat > /tmp/game-rollback.sh <<RBEOF
-#!/bin/sh
-sleep 90
-tc qdisc replace dev ${IFACE} root fq 2>/dev/null
-RBEOF
-    chmod +x /tmp/game-rollback.sh
-    /tmp/game-rollback.sh >/dev/null 2>&1 &
-    local RB_PID=$!
-
-    "$HELPER"
+qos_verify(){
+    local bk="$1" gw okflag=0
+    if qos_dry; then step "(演练模式) 跳过连通性验证"; return 0; fi
     sleep 1
-    local QNOW
-    QNOW=$(tc qdisc show dev "$IFACE" 2>/dev/null | head -1 | awk '{print $2}')
-
-    if ping -c 3 -W 3 1.1.1.1 >/dev/null 2>&1 || ping -c 3 -W 3 223.5.5.5 >/dev/null 2>&1; then
-        kill "$RB_PID" 2>/dev/null || true
-        rm -f /tmp/game-rollback.sh
-        ok "队列整形已生效: ${QNOW:-未知} | 整形速率 ${RATE_KBIT}kbit（带宽 ${BW_IN}Mbps 的 95%）"
-        ok "连通性验证通过，已撤销自动回退"
-    else
-        warn "整形后连通性异常，正在回退..."
-        tc qdisc replace dev "$IFACE" root fq 2>/dev/null || true
-        err "已回退到 fq，队列整形未启用"
-        wait_key; return 1
-    fi
-
-    # ---- 持久化: 重启后自动重新应用（sysctl 会自动生效，tc 不会）----
-    if [ "$INIT" = "systemd" ]; then
-        cat > /etc/systemd/system/game-qdisc.service <<UNITEOF
-[Unit]
-Description=Game latency qdisc shaping (${QDISC_MODE} ${RATE_KBIT}kbit)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=${HELPER}
-ExecStop=${HELPER_OFF}
-
-[Install]
-WantedBy=multi-user.target
-UNITEOF
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        if systemctl enable game-qdisc.service >/dev/null 2>&1; then
-            ok "开机自启已启用: game-qdisc.service"
-        else
-            warn "game-qdisc.service 启用失败，重启后队列整形会丢失"
-        fi
-    elif [ "$INIT" = "openrc" ]; then
-        mkdir -p /etc/local.d
-        cat > /etc/local.d/game-qdisc.start <<'RCEOF'
-#!/bin/sh
-/usr/local/bin/game-qdisc.sh
-RCEOF
-        chmod +x /etc/local.d/game-qdisc.start
-        rc-update add local default >/dev/null 2>&1 || true
-        ok "开机自启已启用: /etc/local.d/game-qdisc.start"
-    else
-        warn "未识别 init 系统，队列整形重启后会丢失（sysctl 参数不受影响）"
-    fi
-
-    # ---- 可选: bufferbloat 实测 ----
+    gw=$(qos_gw)
+    [ -n "$gw" ] && ping -c 2 -W 3 "$gw" >/dev/null 2>&1 && okflag=1
+    [ "$okflag" -eq 0 ] && ping -c 2 -W 3 223.5.5.5 >/dev/null 2>&1 && okflag=1
+    [ "$okflag" -eq 1 ] && return 0
+    err "连通性验证失败, 自动回滚到切换前的配置"
+    if [ -n "$bk" ] && [ -d "$bk" ]; then qos_restore "$bk"; else qos_clean; fi
+    return 1
+}
+qos_apply(){
+    local PROFILE="$1" BW="${2:-}" RTT="${3:-0}" LINE="${4:-cn2}" bk=""
+    bk=$(qos_snapshot)
+    qos_clean || return 1
+    case "$PROFILE" in
+        game)  qos_apply_game  "$BW" "$RTT" "$LINE" || { err "应用失败"; [ -n "$bk" ] && qos_restore "$bk"; return 1; } ;;
+        proxy) qos_apply_proxy "$BW" "$RTT" || { err "应用失败"; [ -n "$bk" ] && qos_restore "$bk"; return 1; } ;;
+        pt)    qos_apply_pt || { err "应用失败"; [ -n "$bk" ] && qos_restore "$bk"; return 1; } ;;
+        *) err "未知档位: $PROFILE"; return 2 ;;
+    esac
+    mkdir -p "$(dirname "$QOS_STATE")" 2>/dev/null
+    { echo "PROFILE=$PROFILE"; echo "BW=$BW"; echo "RTT=$RTT"; echo "LINE=$LINE"
+      echo "APPLIED=$(date '+%Y-%m-%d %H:%M:%S')"; } > "$QOS_STATE"
     echo
-    local DO_TEST
-    centered_read "是否做一次满载延迟验证（约 1MB 流量）? [y/N]" "$BY" DO_TEST
-    if [ "${DO_TEST:-n}" = "y" ] || [ "${DO_TEST:-n}" = "Y" ]; then
-        if command -v curl >/dev/null 2>&1; then
-            info "空载基线..."
-            local BASE LOADED
-            BASE=$(ping -c 5 -i 0.3 -W 2 1.1.1.1 2>/dev/null | awk -F'/' '/rtt|round-trip/{print $5}')
-            info "满载测试中（下行 1MB 同时 ping）..."
-            ( curl -s -o /dev/null --max-time 30 "https://speed.cloudflare.com/__down?bytes=1000000" >/dev/null 2>&1 & )
-            sleep 0.5
-            LOADED=$(ping -c 10 -i 0.3 -W 3 1.1.1.1 2>/dev/null | awk -F'/' '/rtt|round-trip/{print $5}')
-            sleep 4
-            ok "空载平均延迟: ${BASE:-n/a} ms"
-            ok "满载平均延迟: ${LOADED:-n/a} ms"
-            step "两者差距越小越好；差距超过 50ms 说明整形速率偏大，可下调带宽重跑"
-        else
-            warn "未安装 curl，跳过实测"
-        fi
+    qos_verify "$bk"
+}
+qos_status(){
+    local p iface q
+    p=$(qos_cur); iface=$(qos_iface)
+    print_title "当前优化档位"
+    if [ -z "${p:-}" ]; then
+        warn "尚未选择任何优化档位（三档互斥，必须选一个）"
+    else
+        ok "$(qos_pname "$p")  —  $(qos_pdesc "$p")"
+        step "参数: 带宽=$( [ -n "$(qos_sget BW)" ] && echo "$(qos_sget BW)Mbps" || echo 不适用 ) RTT=$( [ -n "$(qos_sget RTT)" ] && echo "$(qos_sget RTT)ms" || echo 不适用 ) 线路=$(qos_sget LINE) 时间=$(qos_sget APPLIED)"
     fi
-
     echo
-    ok "系统参数已写入 $GAME_CONF"
-    ok "带宽 ${BW_IN}Mbps | BDP ${BDP_BYTES}B | 默认缓冲 $((RMEM_DEF / 1024))KB | notsent_lowat $((NOTSENT / 1024))KB"
-    ok "队列: ${QNOW:-$QDISC_MODE} 整形 ${RATE_KBIT}kbit | 已持久化"
-    warn "若之后运行 PT / VLESS 优化，本项队列会被覆盖，需重新运行本项"
+    step "网卡: ${iface:-未知}"
+    q=$(tc qdisc show dev "${iface:-lo}" 2>/dev/null | head -1)
+    step "qdisc: ${q:-未知}"
+    step "TCP: $(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | tr -s ' ') | rmem_max $(sysctl -n net.core.rmem_max 2>/dev/null) | cc $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
+    step "DSCP 规则: $(nft list table inet qos 2>/dev/null | grep -c 'dscp set ef') 条"
+    step "开机自启: qdisc=$(systemctl is-enabled qos-qdisc 2>/dev/null || echo 无) dscp=$(systemctl is-enabled qos-dscp 2>/dev/null || echo 无)"
+    echo
+    if tc -s -d qdisc show dev "${iface:-lo}" 2>/dev/null | grep -q cake; then
+        step "cake 分类计数(确认分流是否生效):"
+        tc -s -d qdisc show dev "$iface" 2>/dev/null | grep -E '^\s+(Bulk|Best Effort|Video|Voice)|av_delay' | head -8
+    fi
     wait_key
 }
+qos_rollback(){
+    local bk=""
+    bk=$(ls -1d "$QOS_BKDIR"/* 2>/dev/null | tail -1)
+    warn "将撤销全部优化并恢复系统默认"
+    step "1/4 停用 qos 服务"
+    svc_stop qos-qdisc >/dev/null 2>&1; svc_disable qos-qdisc >/dev/null 2>&1
+    svc_stop qos-dscp  >/dev/null 2>&1; svc_disable qos-dscp  >/dev/null 2>&1
+    rm -f "$QOS_UNITDIR/qos-qdisc.service" "$QOS_UNITDIR/qos-dscp.service" 2>/dev/null
+    svc_reload
+    step "2/4 删除 nft 表与 qdisc"
+    nft delete table inet qos 2>/dev/null
+    local iface; iface=$(qos_iface)
+    [ -n "$iface" ] && tc qdisc del dev "$iface" root 2>/dev/null
+    step "3/4 恢复被停用的旧 sysctl"
+    local f b
+    for f in "$QOS_SYSDIR"/*.disabled; do
+        [ -f "$f" ] || continue
+        b="${f%.disabled}"
+        case "$b" in */99-qos.conf) continue ;; esac
+        mv -f "$f" "$b" 2>/dev/null && step "  恢复: $(basename "$b")"
+    done
+    rm -f "$QOS_SYSDIR/99-qos.conf" 2>/dev/null
+    rm -f "$QOS_BINDIR/qos-qdisc.sh" "$QOS_BINDIR/qos-dscp.sh" "$QOS_STATE" 2>/dev/null
+    step "4/4 重载 sysctl"
+    qos_dry || sysctl --system >/dev/null 2>&1
+    [ -n "$bk" ] && step "历史快照保留在: $QOS_BKDIR"
+    ok "已回滚"
+    wait_key
+}
+qos_opt(){
+    local want="$1" cur bw rtt line="" ans ports pcount
+    cur=$(qos_cur)
+    clear
+    show_submenu_banner "$(qos_pname "$want")" "$(qos_pcolor "$want")"
+    step "优化目标: $(qos_pdesc "$want")"
+    echo
+    centered_read "回车=配置本档 | s=查看当前档位 | r=撤销全部优化 | 其他=返回" "$BC" ans
+    case "${ans:-}" in
+        '') ;;
+        s|S) qos_status; return 0 ;;
+        r|R) qos_rollback; return 0 ;;
+        *)   return 0 ;;
+    esac
+    if [ -n "${cur:-}" ] && [ "$cur" != "$want" ]; then
+        warn "当前档位为「$(qos_pname "$cur")」，三档互斥，切换会清掉它的全部配置"
+        centered_read "确认切换? (y/N)" "$BY" ans
+        case "${ans:-}" in y|Y|yes|YES) ;; *) info "已取消"; sleep 1; return 0 ;; esac
+    fi
+
+    if [ "$want" != "pt" ]; then
+        local last; last=$(qos_sget BW)
+        while :; do
+            centered_read "标称带宽(Mbps, 必填; 商家标称值, 不信任网卡自报)" "$BC" bw
+            [ -z "${bw:-}" ] && [ -n "${last:-}" ] && bw=$last
+            case "${bw:-}" in ''|*[!0-9]*) warn "请输入整数, 例如 3 / 100 / 1000"; continue ;; esac
+            [ "$bw" -ge 1 ] || { warn "至少 1 Mbps"; continue; }
+            break
+        done
+        if [ "$want" = "game" ]; then
+            info "线路类型决定整形比例: 优化线路 95%/队列1.35xRTT, 普通线路 90%/1.60xRTT"
+            centered_read "线路: cn2/优化线路输入 1, 普通共享线路输入 2" "$BC" ans
+            case "${ans:-}" in 2|163|4837|normal) line="163" ;; *) line="cn2" ;; esac
+            if [ "$bw" -gt "$QOS_CUT" ]; then
+                warn "${bw}Mbps 超过 ${QOS_CUT}Mbps 分界线, 更建议用「大带宽代理优化」(不整形)"
+            fi
+        else
+            if [ "$bw" -le "$QOS_CUT" ]; then
+                warn "${bw}Mbps 未超过 ${QOS_CUT}Mbps, 小水管不整形会更划算, 可考虑「小带宽游戏优化」"
+            fi
+        fi
+        info "正在自动测 RTT (国内多点取中位数, 封 ICMP 的目标自动跳过)..."
+        rtt=$(qos_rtt_auto "$line")
+        step "自动测得 RTT ≈ ${rtt}ms (客户端真实延迟更高, 可手动覆盖)"
+        centered_read "RTT(ms), 回车直接用 ${rtt}" "$BC" ans
+        case "${ans:-}" in ''|*[!0-9]*) rtt=$rtt ;; *) rtt=$ans ;; esac
+    fi
+    echo
+    warn "将执行: 清理旧配置 -> 写入 99-qos.conf -> 应用 qdisc -> DSCP -> 连通性验证(失败自动回滚)"
+    centered_read "确认执行? (y/N)" "$BY" ans
+    case "${ans:-}" in y|Y|yes|YES) ;; *) info "已取消"; sleep 1; return 0 ;; esac
+    echo
+    if qos_apply "$want" "${bw:-}" "${rtt:-0}" "${line:-}"; then
+        echo
+        ok "完成。当前档位: $(qos_pname "$want")"
+        step "查看状态: 主菜单 7 -> 当前优化档位, 或再次进入本菜单"
+        step "撤销全部: 在本菜单选择回滚"
+    fi
+    wait_key
+}
+
+
 
 # ===== qB 控制函数 =====
 qb_stop(){
@@ -3080,8 +3115,8 @@ main_menu() {
     while true; do
         show_banner
         mrow "1" "🔥" "PT 刷流优化"           "高并发 · 抢连接"     "$BG"
-        mrow "2" "🌊" "VLESS 节点优化"         "低延迟 · 大带宽"     "$BC"
-        mrow "3" "🎮" "游戏加速优化"           "最低延迟 · 抗抖动"    "$BM"
+        mrow "2" "🌊" "大带宽代理优化"         "吞吐优先 · >100M"     "$BC"
+        mrow "3" "🎮" "小带宽游戏优化"           "延迟优先 · ≤100M"    "$BM"
         mrow "4" "💾" "qBittorrent 管理"       "安装 · 优化 · 备份"  "$BM"
         mrow "5" "🐳" "Vertex 管理"            "安装 · 卸载"         "$BM"
         mrow "6" "📁" "脚本目录"                "工具箱 · 重装 · 节点" "$BG"
@@ -3092,9 +3127,9 @@ main_menu() {
         panel "$C"
         centered_read "请选择 (0-9)" "$BC" choice
         case "$choice" in
-            1) pt_opt ;;
-            2) vless_opt ;;
-            3) game_opt ;;
+            1) qos_opt pt ;;
+            2) qos_opt proxy ;;
+            3) qos_opt game ;;
             4) qb_menu ;;
             5) vertex_menu ;;
             6) script_directory_menu ;;
